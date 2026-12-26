@@ -2,7 +2,8 @@
 import json
 import os
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 ROLE_THRESHOLDS = [
     (0,    1382042066468737164),  # Recruit - immediately for Raiders, after TRIAL_HOLD_DAYS for Trials
@@ -18,6 +19,28 @@ ROLE_THRESHOLDS = [
 TRIAL_HOLD_DAYS = 30  # A Trial has no rank at all before this
 LOST_ROLE_GRACE = timedelta(days=7)  # Losing the role for longer restarts a returning Trial's clock
 AUDIT_WINDOW = timedelta(days=45)  # How far back Discord keeps audit log entries
+TIMEZONE = ZoneInfo("Europe/Berlin")  # Central European time, summer time included
+PROMOTION_HOUR = 20  # Everyone due on a date is promoted together at this hour
+
+
+def local_date(when: datetime) -> date:
+    return when.astimezone(TIMEZONE).date()
+
+
+def is_promotion_time(now: datetime) -> bool:
+    """From the promotion hour until midnight."""
+    return now.astimezone(TIMEZONE).hour >= PROMOTION_HOUR
+
+
+def days_served(start: datetime, now: datetime) -> int:
+    """
+    Days counted by date, not by the minute: each new day counts from the promotion hour.
+    So everyone due on a date is due at the same moment, even if they started late in the evening.
+    """
+    if now < start:
+        return -1
+    days = (local_date(now) - local_date(start)).days
+    return max(days if is_promotion_time(now) else days - 1, 0)
 
 
 def _threshold(days: int, is_trial: bool) -> int:

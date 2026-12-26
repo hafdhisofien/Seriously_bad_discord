@@ -15,8 +15,7 @@ import json
 import random
 from dataclasses import dataclass
 from discord.ext import commands, tasks
-from datetime import datetime, timedelta, timezone
-from zoneinfo import ZoneInfo
+from datetime import datetime, time, timedelta, timezone
 from PIL import Image
 import requests
 
@@ -62,12 +61,11 @@ UMOR_USER_ID = 359397805682589698
 # When this user posts anywhere in the server at night, tell them to go to sleep
 SLEEPY_USER_ID = 239089586964267008
 SLEEPY_MESSAGE = "go to sleep lil bro"
-SLEEPY_TIMEZONE = ZoneInfo("Europe/Berlin")  # Central European time, summer time included
 SLEEPY_HOURS = range(0, 6)  # From midnight until 06:00
 
 
 def _is_sleepy_time(now: datetime | None = None) -> bool:
-    return (now or ranks.utcnow()).astimezone(SLEEPY_TIMEZONE).hour in SLEEPY_HOURS
+    return (now or ranks.utcnow()).astimezone(ranks.TIMEZONE).hour in SLEEPY_HOURS
 
 
 # Ranking only applies to members holding one of these roles.
@@ -136,6 +134,13 @@ except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
 
 # Held for every clock or rank change, so the daily check and live events can't interleave
 _rank_lock = asyncio.Lock()
+
+# Someone who loses Trial/Raider keeps their rank this long, in case it was a misclick or a role swap
+ROLE_LOSS_WAIT_SECONDS = 5 * 60
+_pending_losses: set[asyncio.Task] = set()  # Python may drop a task that nothing refers to
+
+RANK_CHECK_TRIES = 6  # If Discord has problems at the promotion hour, try again
+RANK_CHECK_RETRY_SECONDS = 10 * 60
 
 
 def _save_clocks() -> None:
@@ -476,7 +481,7 @@ async def on_ready():
     if RANK_DRY_RUN:
         print("DRY RUN: no roles, messages or files will be changed.")
         try:
-            await _run_rank_check()
+            await _startup_rank_check()
         finally:
             await bot.close()
         return
@@ -494,6 +499,7 @@ async def on_ready():
     # Start update_roles task only if not already running
     if not update_roles.is_running():
         update_roles.start()
+        await _startup_rank_check()
 
     # Preload pickle detector in background so first image doesn't block the bot
     if CLIP_ENABLED:
@@ -532,6 +538,10 @@ async def on_member_update(before, after):
             elif held_before and not held_after and clock is not None:
                 clock_store.clocks[after.id] = ranks.on_loss(clock, now)
                 _save_clocks()
+            if held_before and not held_after:
+                task = asyncio.create_task(_remove_rank_after_wait(after.id))
+                _pending_losses.add(task)
+                task.add_done_callback(_pending_losses.discard)
 
             if held_after - held_before and await _sync_from_audit_log(guild):
                 await _apply_roles_for_member(after, guild, guild.get_channel(PROMOTION_CHANNEL_ID))
@@ -539,6 +549,21 @@ async def on_member_update(before, after):
             print(f"❌ Missing permissions to update roles for {after.name}")
         except Exception as e:
             print(f"⚠️ Error updating roles for {after.name}: {e}")
+
+
+async def _remove_rank_after_wait(member_id: int) -> None:
+    """Take the rank of someone who lost Trial/Raider, unless they got a role back in the meantime."""
+    await asyncio.sleep(ROLE_LOSS_WAIT_SECONDS)
+    async with _rank_lock:
+        guild = bot.get_guild(GUILD_ID)  # Looked up now: a reconnect replaces the old one
+        member = guild.get_member(member_id) if guild else None
+        if member is None or _held_checked_ids(member):
+            return
+        try:
+            if await _sync_from_audit_log(guild):
+                await _apply_roles_for_member(member, guild, None)
+        except Exception as e:
+            print(f"⚠️ Could not remove the rank of {member.name}, will retry at the next rank check: {e}")
 
 
 @bot.event
@@ -623,40 +648,61 @@ async def on_command_error(ctx, error):
         pass
 
 
-async def _run_rank_check() -> None:
-    """Sync every clock, then set every member's rank."""
+async def _run_rank_check(hold_promotions: bool = False) -> bool:
+    """Sync every clock, then set every member's rank. False if it's worth trying again."""
     guild = bot.get_guild(GUILD_ID)
     if not guild:
         print("⚠️ Guild not found — skipping rank updates.")
-        return
+        return False
     if not _clocks_usable:
         print(f"❌ {clock_store.path} is unreadable — skipping rank updates.")
-        return
+        return True
     if not _get_checked_roles(guild):
         print("⚠️ No Trial/Raider roles found — skipping rank updates.")
-        return
+        return True
 
     channel = guild.get_channel(PROMOTION_CHANNEL_ID)
+    complete = True
     async with _rank_lock:
         if not await _sync_clocks(guild):
             print("⚠️ Audit log unavailable — leaving every rank as it is.")
-            return
+            return False
         for member in list(guild.members):
             try:
-                await _apply_roles_for_member(member, guild, channel)
+                await _apply_roles_for_member(member, guild, channel, hold_promotions)
             except discord.Forbidden:
                 print(f"❌ Missing permissions to update roles for {member.name}")
             except Exception as e:
                 print(f"⚠️ Error updating roles for {member.name}: {e}")
+                complete = False
+    return complete
 
 
-@tasks.loop(hours=24)
-async def update_roles():
+async def _startup_rank_check() -> None:
+    """
+    Catch up on what happened while the bot was offline. Promotions missed at the promotion hour
+    still go out the same evening; after midnight they wait for the next one.
+    """
     try:
-        await _run_rank_check()
+        await _run_rank_check(hold_promotions=not ranks.is_promotion_time(ranks.utcnow()))
     except Exception as e:
-        # An uncaught error would stop the daily loop for good
-        print(f"⚠️ Rank check failed, will retry at the next one: {e}")
+        print(f"⚠️ Rank check at startup failed, will retry at the promotion hour: {e}")
+
+
+@tasks.loop(time=time(ranks.PROMOTION_HOUR, tzinfo=ranks.TIMEZONE))
+async def update_roles():
+    """Everyone due today is promoted together. The day starts counting at this hour, see ranks.days_served."""
+    for attempt in range(1, RANK_CHECK_TRIES + 1):
+        try:
+            if await _run_rank_check():
+                print("✅ Daily rank check done.")
+                return
+        except Exception as e:
+            # An uncaught error would stop the daily loop for good
+            print(f"⚠️ Rank check failed: {e}")
+        if attempt < RANK_CHECK_TRIES:
+            print(f"🔁 Trying the rank check again in {RANK_CHECK_RETRY_SECONDS // 60} minutes.")
+            await asyncio.sleep(RANK_CHECK_RETRY_SECONDS)
 
 
 async def _forget_manual_rank(member: discord.Member) -> None:
@@ -685,11 +731,10 @@ async def set_member_start(ctx, member: discord.Member, start_date: str):
     _save_member_join_overrides()
     await _forget_manual_rank(member)
 
-    now = datetime.now(timezone.utc)
-    days = (now - parsed).days
+    days = max(ranks.days_served(parsed, ranks.utcnow()), 0)
     await ctx.send(
         f"✅ Promotion timer for {member.mention} now starts **{parsed.date().isoformat()}** "
-        f"({days} day(s) counted so far). Roles will update on the next daily check, "
+        f"({days} day(s) counted so far). Roles will update at {ranks.PROMOTION_HOUR}:00 German time, "
         f"or run `!apply_member_roles {member.id}` now."
     )
 
@@ -729,9 +774,11 @@ def _promotion_card(member: discord.Member, role: discord.Role, text: str, days:
     return card
 
 
-async def _apply_roles_for_member(member: discord.Member, guild: discord.Guild, channel: discord.abc.Messageable | None) -> str | None:
+async def _apply_roles_for_member(member: discord.Member, guild: discord.Guild, channel: discord.abc.Messageable | None,
+                                  hold_promotions: bool = False) -> str | None:
     """
     Give one member the rank they have earned. The only place ranks are changed.
+    With hold_promotions, anyone due a higher rank is left for the next promotion hour.
     Call with _rank_lock held. Returns a status message, or None if skipped.
     """
     if member.bot:
@@ -754,16 +801,16 @@ async def _apply_roles_for_member(member: discord.Member, guild: discord.Guild, 
         if clock is None:
             return f"Skipped {member.mention}: promotion start date not known yet."
         start, source = clock
-        days = (ranks.utcnow() - start).days
+        days = ranks.days_served(start, ranks.utcnow())
         is_trial = _is_trial(member)
         target_id = ranks.rank_for(days, is_trial)
         if manual is not None:
-            earned_then = ranks.rank_for((manual.when - start).days, is_trial)
+            earned_then = ranks.rank_for(ranks.days_served(start, manual.when), is_trial)
             if not manual.beaten_by(ranks.rank_index(target_id), ranks.rank_index(earned_then)):
                 if RANK_DRY_RUN and _held_rank_ids(member) != ({target_id} - {None}):
                     print(f"[DRY RUN] {member.name} ({member.id}): kept as is, rank set by hand on {manual.when.date()}")
                 return f"ℹ️ {member.mention} keeps the rank an admin set by hand on {manual.when.date()}."
-        reason = f"{'Trial' if is_trial else 'Raider'}, {days} days since {start.date()}, {source}"
+        reason = f"{'Trial' if is_trial else 'Raider'}, {days} days since {ranks.local_date(start)}, {source}"
 
     target = guild.get_role(target_id) if target_id else None
     if target_id and target is None:
@@ -775,6 +822,11 @@ async def _apply_roles_for_member(member: discord.Member, guild: discord.Guild, 
     new_name = target.name if target else "no rank"
     if not to_remove and not to_add:
         return f"ℹ️ {member.mention} already has **{new_name}** ({reason})."
+
+    promoted = to_add and all(ranks.rank_index(target.id) > ranks.rank_index(r.id) for r in current)
+    if promoted and hold_promotions:
+        print(f"⏳ {member.name} ({member.id}): {new_name} waits until {ranks.PROMOTION_HOUR}:00 ({reason})")
+        return f"⏳ {member.mention} gets **{new_name}** at {ranks.PROMOTION_HOUR}:00 German time."
 
     old_name = ", ".join(role.name for role in current) or "no rank"
     prefix = "[DRY RUN] " if RANK_DRY_RUN else ""
@@ -789,7 +841,6 @@ async def _apply_roles_for_member(member: discord.Member, guild: discord.Guild, 
         await member.remove_roles(*to_remove)
     print(f"🎖️ {change}")
 
-    promoted = to_add and all(ranks.rank_index(target.id) > ranks.rank_index(r.id) for r in current)
     if promoted and channel:
         try:
             text = messages.next_promotion(target.id)
@@ -814,7 +865,7 @@ async def rank_info(ctx, member: discord.Member):
         return
 
     start, source = clock
-    days = (ranks.utcnow() - start).days
+    days = max(ranks.days_served(start, ranks.utcnow()), 0)
     is_trial = _is_trial(member)
 
     def role_name(role_id: int | None) -> str:
@@ -823,7 +874,7 @@ async def rank_info(ctx, member: discord.Member):
 
     lines = [
         f"**Rank info for {member.mention}** ({'Trial' if is_trial else 'Raider'})",
-        f"• Clock started: **{start.date()}** ({source})",
+        f"• Clock started: **{ranks.local_date(start)}** ({source})",
         f"• Days counted: **{days}**",
         f"• Earned rank: **{role_name(ranks.rank_for(days, is_trial))}**",
     ]
@@ -835,7 +886,8 @@ async def rank_info(ctx, member: discord.Member):
     upcoming = ranks.next_rank(days, is_trial)
     if upcoming:
         needed, role_id = upcoming
-        lines.append(f"• Next: **{role_name(role_id)}** on **{(start + timedelta(days=needed)).date()}**")
+        due = ranks.local_date(start) + timedelta(days=needed)
+        lines.append(f"• Next: **{role_name(role_id)}** on **{due}** at {ranks.PROMOTION_HOUR}:00 German time")
     await ctx.send("\n".join(lines), allowed_mentions=discord.AllowedMentions.none())
 
 
