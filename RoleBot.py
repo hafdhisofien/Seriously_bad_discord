@@ -9,10 +9,19 @@ try:
 except ImportError:
     pass
 import asyncio
+import json
 from discord.ext import commands, tasks
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from PIL import Image
 import requests
+
+import ranks
+from ranks import ROLE_THRESHOLDS
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+# RANK_DRY_RUN=1: log what the rank check would change, then exit. Changes nothing.
+RANK_DRY_RUN = os.environ.get("RANK_DRY_RUN") == "1"
 
 intents = discord.Intents.default()
 intents.members = True
@@ -41,24 +50,214 @@ pickle_detector = None
 UMOR_EMOJI_ID = "1472933034398318614"
 UMOR_USER_ID = 359397805682589698
 
-CHECKED_ROLE_IDS = {
-    1020682173759627265,  
-    1055504940019232870,  
-    1037479415472459886,  
-}
+# Whenever this user posts in the promotion channel, tell him to go to sleep
+SLEEPY_USER_ID = 239089586964267008
+SLEEPY_MESSAGE = "go to sleep lil bro"
 
-ROLE_THRESHOLDS = [
-    (0,   1382042066468737164),  # Recruit - 1 Month
-    (90,   1382044635681259640),  # Squire - 3 Months
-    (180,  1382047496343388240),  # Knight - 6 Months
-    (365,  1382047626417143898),  # Champion - 1 Year
-    (730,  1382061051142602822),  # Veteran - 2 Years
-    (1095, 1382058816878678116),  # Warlord - 3 Years
-    (1460, 1382066528421281802),  # Elder - 4 Years
-    (1825, 1382071830797615114),  # Legend - 5 Years
-]
+# Auto-delete every message this user posts, in every channel of the server
+
+EDIUM_USER_ID = 140913282767781888
+EDIUM_PURGE_ENABLED = True
+EDIUM_NOTICE = "edium detected, opinion rejected"
+
+# Post the notice at most once per channel per interval, so bursts don't spam the channel
+EDIUM_NOTICE_COOLDOWN_SECONDS = 30
+_edium_last_notice: dict[int, float] = {}
+
+# Ranking only applies to members holding one of these roles.
+# Matched case-insensitively by role name so it survives role ID changes.
+TRIAL_ROLE_NAME = "trial"
+CHECKED_ROLE_NAMES = {TRIAL_ROLE_NAME, "raider", "retail raider", "forever raider"}
+
+
+def _get_checked_roles(guild: discord.Guild) -> list[discord.Role]:
+    """Return the guild roles that make a member eligible for ranking."""
+    return [role for role in guild.roles if role.name.strip().lower() in CHECKED_ROLE_NAMES]
+
+
+def _held_checked_ids(member: discord.Member) -> set[int]:
+    """IDs of the Trial/Raider roles this member holds."""
+    return {role.id for role in _get_checked_roles(member.guild)} & {role.id for role in member.roles}
+
+
+def _trial_ids(guild: discord.Guild) -> set[int]:
+    return {role.id for role in guild.roles if role.name.strip().lower() == TRIAL_ROLE_NAME}
+
+
+def _is_trial(member: discord.Member) -> bool:
+    """True if the member holds Trial, even alongside a team role such as Forever Raider."""
+    return bool(_held_checked_ids(member) & _trial_ids(member.guild))
+
 
 START_DATE = datetime(2023, 12, 30, tzinfo=timezone.utc)
+
+# Per-user promotion start overrides (user_id -> ISO date string).
+# Used when someone lurked before becoming a guild member; promotion time counts from override date.
+MEMBER_JOIN_OVERRIDES_FILE = os.path.join(BASE_DIR, "member_join_overrides.json")
+MEMBER_JOIN_OVERRIDES: dict[int, datetime] = {}
+
+
+def _load_member_join_overrides() -> None:
+    """Load persisted overrides from disk into MEMBER_JOIN_OVERRIDES."""
+    if not os.path.exists(MEMBER_JOIN_OVERRIDES_FILE):
+        return
+    try:
+        with open(MEMBER_JOIN_OVERRIDES_FILE, encoding="utf-8") as f:
+            raw = json.load(f)
+        for user_id_str, date_str in raw.items():
+            MEMBER_JOIN_OVERRIDES[int(user_id_str)] = datetime.fromisoformat(date_str)
+    except (OSError, json.JSONDecodeError, ValueError) as e:
+        print(f"⚠️ Could not load {MEMBER_JOIN_OVERRIDES_FILE}: {e}")
+
+
+def _save_member_join_overrides() -> None:
+    """Persist MEMBER_JOIN_OVERRIDES to disk."""
+    raw = {str(uid): dt.isoformat() for uid, dt in MEMBER_JOIN_OVERRIDES.items()}
+    with open(MEMBER_JOIN_OVERRIDES_FILE, "w", encoding="utf-8") as f:
+        json.dump(raw, f, indent=2)
+
+
+_load_member_join_overrides()
+
+# When each member first got Trial/Raider. An override above always wins over this.
+clock_store = ranks.ClockStore(os.path.join(BASE_DIR, "member_clocks.json"))
+try:
+    clock_store.load()
+    _clocks_usable = True
+except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+    _clocks_usable = False
+    print(f"❌ Could not read {clock_store.path}: {e}. Ranking is OFF until it is repaired.")
+
+# Held for every clock or rank change, so the daily check and live events can't interleave
+_rank_lock = asyncio.Lock()
+
+
+def _save_clocks() -> None:
+    if not RANK_DRY_RUN:
+        clock_store.save()
+
+
+def _clock_for(member: discord.Member) -> tuple[datetime, str] | None:
+    """(promotion clock start, where it came from), or None if unknown."""
+    override = MEMBER_JOIN_OVERRIDES.get(member.id)
+    if override is not None:
+        return override, "manual override"
+    clock = clock_store.clocks.get(member.id)
+    return (clock.start, clock.source) if clock else None
+
+
+async def _fetch_role_events(guild: discord.Guild) -> dict[int, list[ranks.RoleEvent]] | None:
+    """Trial/Raider role changes per member from the audit log, or None if it can't be read."""
+    checked = {role.id for role in _get_checked_roles(guild)}
+    rank_ids = {role_id for _, role_id in ROLE_THRESHOLDS}
+    events: dict[int, list[ranks.RoleEvent]] = {}
+    try:
+        async for entry in guild.audit_logs(
+            action=discord.AuditLogAction.member_role_update,
+            after=ranks.utcnow() - ranks.AUDIT_WINDOW,
+            limit=None,
+        ):
+            added = {r.id for r in getattr(entry.after, "roles", [])}
+            removed = {r.id for r in getattr(entry.before, "roles", [])}
+            if entry.target is not None and (added | removed) & (checked | rank_ids):
+                events.setdefault(entry.target.id, []).append(ranks.RoleEvent(
+                    entry.created_at, added & checked, removed & checked,
+                    added & rank_ids, removed & rank_ids, manual=entry.user_id != bot.user.id,
+                ))
+    except discord.Forbidden:
+        print("⚠️ The bot needs the View Audit Log permission. Until then no ranks are changed.")
+        return None
+    except discord.HTTPException as e:
+        print(f"⚠️ Could not read the audit log, will retry at the next check: {e}")
+        return None
+    return events
+
+
+def _held_rank_ids(member: discord.Member) -> set[int]:
+    return {role_id for _, role_id in ROLE_THRESHOLDS} & {role.id for role in member.roles}
+
+
+def _sync_manual_ranks(guild: discord.Guild, events: dict[int, list[ranks.RoleEvent]]) -> None:
+    """Note ranks that were given or taken by hand, so the bot leaves them alone."""
+    store = clock_store
+    for member in guild.members:
+        if member.bot:
+            continue
+        manual = ranks.manual_rank(
+            events.get(member.id, []), _held_checked_ids(member), _held_rank_ids(member),
+            store.manual.get(member.id), store.audit_seen,
+        )
+        if manual is None:
+            store.manual.pop(member.id, None)
+        else:
+            store.manual[member.id] = manual
+    newest = [e.when for member_events in events.values() for e in member_events]
+    if newest:
+        store.audit_seen = max(newest + ([store.audit_seen] if store.audit_seen else []))
+
+
+async def _sync_from_audit_log(guild: discord.Guild) -> bool:
+    """
+    Refresh the manual ranks. False means the audit log can't be read; ranks must then be
+    left alone, because a manual change could be undone without knowing it.
+    """
+    events = await _fetch_role_events(guild)
+    if events is None:
+        return False
+    _sync_manual_ranks(guild, events)
+    _save_clocks()
+    return True
+
+
+async def _sync_clocks(guild: discord.Guild) -> bool:
+    """
+    Bring clocks and manual ranks up to date, including changes made while the bot was offline.
+    Returns False, with nothing changed, if the audit log can't be read.
+    """
+    events = await _fetch_role_events(guild)
+    if events is None:
+        return False
+
+    now = ranks.utcnow()
+    store = clock_store
+    holders = {m.id: m for m in guild.members if not m.bot and _held_checked_ids(m)}
+
+    first_run = not store.migrated
+    if first_run:
+        for member in holders.values():
+            if not _is_trial(member):
+                # Existing Raiders keep the clock they have always had
+                store.clocks[member.id] = ranks.Clock(
+                    max(member.joined_at or now, START_DATE), "Discord join date"
+                )
+        store.migrated = True
+
+    if guild.chunked:  # Otherwise absent members may just not be loaded
+        for user_id, clock in list(store.clocks.items()):
+            if user_id not in holders:
+                store.clocks[user_id] = ranks.on_loss(clock, now)
+
+    trial_ids = _trial_ids(guild)
+    for member in holders.values():
+        known = store.clocks.get(member.id)
+        if known is not None and known.lost_at is None:
+            continue
+        mine = [e for e in events.get(member.id, []) if known is None or e.when > known.lost_at]
+        clock = ranks.replay(mine, _held_checked_ids(member), trial_ids, known)
+        if clock is None and first_run:
+            start = max(member.joined_at or now, now - ranks.AUDIT_WINDOW)
+            clock = ranks.Clock(start, "estimated: role is older than the audit log")
+            print(
+                f"⚠️ {member.name} ({member.id}) got Trial before the audit log begins. Using "
+                f"{start.date()}. Correct it with !set_member_start if needed."
+            )
+        elif clock is None or clock.lost_at is not None:
+            clock = ranks.on_gain(clock, now, _is_trial(member), "first seen by daily check")
+        store.clocks[member.id] = clock
+
+    _sync_manual_ranks(guild, events)
+    _save_clocks()
+    return True
 
 
 # ========== WHATAPICKLE DETECTOR ==========
@@ -156,7 +355,7 @@ async def check_image_for_pickle(image_url: str) -> tuple[bool, float]:
     Returns: (has_pickle: bool, confidence: float)
     """
     if not CLIP_ENABLED:
-        return True, 1.0  # Skip check if disabled
+        return False, 0.0  # Skip check if disabled
     
     try:
         # Download media
@@ -208,14 +407,14 @@ async def check_image_for_pickle(image_url: str) -> tuple[bool, float]:
                 
                 if not frames_to_check:
                     print(f"⚠️ No frames extracted from video")
-                    return True, 1.0
+                    return False, 0.0
                     
             except ImportError:
                 print(f"⚠️ opencv-python not installed - run: pip install opencv-python")
-                return True, 1.0  # Allow if opencv not available
+                return False, 0.0  # Allow if opencv not available
             except Exception as e:
                 print(f"⚠️ Error extracting video frames: {e}")
-                return True, 1.0
+                return False, 0.0
         else:
             # Image (GIF, PNG, JPG, etc.)
             image_data = io.BytesIO(response.content)
@@ -245,7 +444,7 @@ async def check_image_for_pickle(image_url: str) -> tuple[bool, float]:
         # Load detector in a thread so HF download + model load don't block the event loop
         detector = await asyncio.to_thread(get_pickle_detector)
         if detector is None:
-            return True, 1.0
+            return False, 0.0
 
         max_pickle_confidence = 0.0
         best_frame = None
@@ -293,10 +492,10 @@ async def check_image_for_pickle(image_url: str) -> tuple[bool, float]:
         
     except requests.RequestException as e:
         print(f"⚠️ Failed to download image: {e}")
-        return True, 1.0  # Allow if download fails
+        return False, 0.0  # Allow if download fails
     except Exception as e:
         print(f"⚠️ Error checking image: {e}")
-        return True, 1.0  # Allow if check fails
+        return False, 0.0  # Allow if check fails
 
 
 async def extract_media_from_embeds(message):
@@ -369,14 +568,54 @@ async def process_message_attachments(message):
     
     # If no media found at all
     if not results:
-        return True, []
+        return False, []
     
     return all_have_pickles, results
+
+
+async def _handle_edium_message(message) -> bool:
+    """
+    Delete a message from the blocked user and post the rejection notice.
+    Returns True when the message was handled (so on_message should stop there).
+    """
+    if not EDIUM_PURGE_ENABLED or message.guild is None or message.author.id != EDIUM_USER_ID:
+        return False
+
+    try:
+        await message.delete()
+    except discord.NotFound:
+        return True
+    except discord.Forbidden:
+        print(f"❌ Missing Manage Messages in #{message.channel} — could not delete edium's message")
+        return True
+    except Exception as e:
+        print(f"⚠️ Error deleting edium's message: {e}")
+        return True
+
+    now = asyncio.get_running_loop().time()
+    if now - _edium_last_notice.get(message.channel.id, 0.0) >= EDIUM_NOTICE_COOLDOWN_SECONDS:
+        _edium_last_notice[message.channel.id] = now
+        try:
+            await message.channel.send(EDIUM_NOTICE)
+        except discord.Forbidden:
+            print(f"❌ Missing permissions to send the edium notice in #{message.channel}")
+        except Exception as e:
+            print(f"⚠️ Error sending edium notice: {e}")
+
+    return True
 
 
 @bot.event
 async def on_ready():
     print(f'{bot.user} is online and watching for promotions.')
+    if RANK_DRY_RUN:
+        print("DRY RUN: no roles, messages or files will be changed.")
+        try:
+            await _run_rank_check()
+        finally:
+            await bot.close()
+        return
+
     # Set bot nickname to SBbot on the main guild
     guild = bot.get_guild(GUILD_ID)
     if guild:
@@ -401,18 +640,80 @@ async def on_ready():
         asyncio.create_task(_preload_detector())
 
 @bot.event
-async def on_member_join(member):
-    guild = bot.get_guild(GUILD_ID)
-    recruit_role = guild.get_role(1382042066468737164)
-    if recruit_role:
-        await member.add_roles(recruit_role)
+async def on_member_update(before, after):
+    """Start or stop a member's clock when their Trial/Raider roles change, and rank them on a gain."""
+    guild = after.guild
+    if RANK_DRY_RUN or guild.id != GUILD_ID or after.bot:
+        return
+
+    checked = {role.id for role in _get_checked_roles(guild)}
+    held_before = checked & {role.id for role in before.roles}
+    held_after = checked & {role.id for role in after.roles}
+    if held_before == held_after:
+        return
+
+    now = ranks.utcnow()
+    async with _rank_lock:
+        # Before the first daily check there are no clocks yet; that check picks this member up.
+        if not _clocks_usable or not clock_store.migrated:
+            return
+        try:
+            clock = clock_store.clocks.get(after.id)
+            if held_after and not held_before:
+                clock_store.clocks[after.id] = ranks.on_gain(
+                    clock, now, bool(held_after & _trial_ids(guild)), "role given", after.joined_at
+                )
+                _save_clocks()
+            elif held_before and not held_after and clock is not None:
+                clock_store.clocks[after.id] = ranks.on_loss(clock, now)
+                _save_clocks()
+
+            if held_after - held_before and await _sync_from_audit_log(guild):
+                await _apply_roles_for_member(after, guild, guild.get_channel(PROMOTION_CHANNEL_ID))
+        except discord.Forbidden:
+            print(f"❌ Missing permissions to update roles for {after.name}")
+        except Exception as e:
+            print(f"⚠️ Error updating roles for {after.name}: {e}")
+
+
+@bot.event
+async def on_member_remove(member):
+    """Leaving the server loses every role, so the clock stops too."""
+    if RANK_DRY_RUN or member.guild.id != GUILD_ID:
+        return
+    async with _rank_lock:
+        clock = clock_store.clocks.get(member.id)
+        if not _clocks_usable or clock is None:
+            return
+        clock_store.clocks[member.id] = ranks.on_loss(clock, ranks.utcnow())
+        try:
+            _save_clocks()
+        except OSError as e:
+            print(f"⚠️ Could not save {clock_store.path}: {e}")
+
 
 @bot.event
 async def on_message(message):
+    if RANK_DRY_RUN:
+        return
+
     # Ignore messages from bots
     if message.author.bot:
         await bot.process_commands(message)
         return
+
+    # Blocked user: nuke the message everywhere, no commands processed
+    if await _handle_edium_message(message):
+        return
+
+    # Tell the sleepy one to go to bed whenever he posts in the promotion channel
+    if message.channel.id == PROMOTION_CHANNEL_ID and message.author.id == SLEEPY_USER_ID:
+        try:
+            await message.reply(SLEEPY_MESSAGE)
+        except discord.Forbidden:
+            print(f"❌ Missing permissions to reply in #{message.channel.name}")
+        except Exception as e:
+            print(f"⚠️ Error sending sleepy reply: {e}")
 
     # When :Umor: emoji is used, ping Umor in this channel
     if UMOR_EMOJI_ID in message.content:
@@ -422,7 +723,7 @@ async def on_message(message):
             print(f"❌ Missing permissions to send message in #{message.channel.name}")
         except Exception as e:
             print(f"⚠️ Error sending Umor ping: {e}")
-    
+
     # Check if message is in the cooking channel (applies to ALL users)
     if message.channel.id == COOKING_CHANNEL_ID:
         # Check messages with attachments OR embeds (GIF picker)
@@ -459,69 +760,254 @@ async def on_message(message):
     # Process commands (important for bot commands to still work)
     await bot.process_commands(message)
 
-@tasks.loop(hours=24)
-async def update_roles():
+async def _run_rank_check() -> None:
+    """Sync every clock, then set every member's rank."""
     guild = bot.get_guild(GUILD_ID)
     if not guild:
+        print("⚠️ Guild not found — skipping rank updates.")
+        return
+    if not _clocks_usable:
+        print(f"❌ {clock_store.path} is unreadable — skipping rank updates.")
+        return
+    if not _get_checked_roles(guild):
+        print("⚠️ No Trial/Raider roles found — skipping rank updates.")
         return
 
     channel = guild.get_channel(PROMOTION_CHANNEL_ID)
-    if not channel:
+    async with _rank_lock:
+        if not await _sync_clocks(guild):
+            print("⚠️ Audit log unavailable — leaving every rank as it is.")
+            return
+        for member in list(guild.members):
+            try:
+                await _apply_roles_for_member(member, guild, channel)
+            except discord.Forbidden:
+                print(f"❌ Missing permissions to update roles for {member.name}")
+            except Exception as e:
+                print(f"⚠️ Error updating roles for {member.name}: {e}")
+
+
+@tasks.loop(hours=24)
+async def update_roles():
+    try:
+        await _run_rank_check()
+    except Exception as e:
+        # An uncaught error would stop the daily loop for good
+        print(f"⚠️ Rank check failed, will retry at the next one: {e}")
+
+
+async def _forget_manual_rank(member: discord.Member) -> None:
+    """A start date set by an admin is newer than any rank set by hand before it."""
+    async with _rank_lock:
+        # Sync first, or an entry not handled yet would bring the old manual rank back
+        if _clocks_usable and clock_store.migrated and await _sync_from_audit_log(member.guild):
+            if clock_store.manual.pop(member.id, None) is not None:
+                _save_clocks()
+
+
+@bot.command()
+@commands.has_permissions(administrator=True)
+async def set_member_start(ctx, member: discord.Member, start_date: str):
+    """
+    Override when a member's promotion timer starts (YYYY-MM-DD).
+    Example: !set_member_start @Mafia 2026-05-28
+    """
+    try:
+        parsed = datetime.strptime(start_date, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    except ValueError:
+        await ctx.send("❌ Invalid date. Use `YYYY-MM-DD`, e.g. `2026-05-28`.")
         return
 
+    MEMBER_JOIN_OVERRIDES[member.id] = parsed
+    _save_member_join_overrides()
+    await _forget_manual_rank(member)
+
     now = datetime.now(timezone.utc)
-    days_since_start = (now - START_DATE).days
+    days = (now - parsed).days
+    await ctx.send(
+        f"✅ Promotion timer for {member.mention} now starts **{parsed.date().isoformat()}** "
+        f"({days} day(s) counted so far). Roles will update on the next daily check, "
+        f"or run `!apply_member_roles {member.id}` now."
+    )
 
-    checked_roles = [guild.get_role(rid) for rid in CHECKED_ROLE_IDS if guild.get_role(rid) is not None]
-    promotion_roles = [guild.get_role(rid) for _, rid in ROLE_THRESHOLDS if guild.get_role(rid) is not None]
 
-    for member in guild.members:
-        if member.bot:
-            continue
+@bot.command()
+@commands.has_permissions(administrator=True)
+async def clear_member_start(ctx, member: discord.Member):
+    """Remove a custom promotion start date; go back to the recorded clock."""
+    if member.id not in MEMBER_JOIN_OVERRIDES:
+        await ctx.send(f"ℹ️ {member.mention} has no promotion start override.")
+        return
 
-        has_any_checked_role = any(role in member.roles for role in checked_roles)
+    del MEMBER_JOIN_OVERRIDES[member.id]
+    _save_member_join_overrides()
+    await _forget_manual_rank(member)
+    await ctx.send(
+        f"✅ Removed promotion override for {member.mention}. "
+        f"Run `!apply_member_roles {member.id}` to refresh roles now."
+    )
 
-        if not has_any_checked_role:
-            roles_to_remove = [r for r in promotion_roles if r in member.roles]
-            if roles_to_remove:
-                print(f"Attempting to remove these roles from {member.name}: {[r.name for r in roles_to_remove]}")
-                try:
-                    await member.remove_roles(*roles_to_remove)
-                    print(f"Successfully removed promotion roles from {member.name} because they lack required roles.")
-                except discord.Forbidden:
-                    print(f"❌ Missing permissions to remove roles from {member.name}")
-                except Exception as e:
-                    print(f"⚠️ Error removing roles from {member.name}: {e}")
-            else:
-                print(f"No promotion roles to remove from {member.name}")
-            continue
 
-        now = datetime.now(timezone.utc)
-        member_joined_at = member.joined_at or now
-        effective_start = max(member_joined_at, START_DATE)
-        days_since_effective_start = (now - effective_start).days
+async def _apply_roles_for_member(member: discord.Member, guild: discord.Guild, channel: discord.abc.Messageable | None) -> str | None:
+    """
+    Give one member the rank they have earned. The only place ranks are changed.
+    Call with _rank_lock held. Returns a status message, or None if skipped.
+    """
+    if member.bot:
+        return None
+    if not _get_checked_roles(guild):
+        return f"Skipped {member.mention}: no Trial/Raider roles found."
 
-        role_to_assign = None
-        for threshold_days, role_id in reversed(ROLE_THRESHOLDS):
-            if days_since_effective_start >= threshold_days:
-                role_to_assign = guild.get_role(role_id)
-                break
+    rank_ids = {role_id for _, role_id in ROLE_THRESHOLDS}
+    current = [role for role in member.roles if role.id in rank_ids]
 
-        if role_to_assign is None:
-            continue
+    manual = clock_store.manual.get(member.id)
 
-        roles_to_remove = [r for r in promotion_roles if r in member.roles and r != role_to_assign]
+    if not _held_checked_ids(member):
+        if manual is not None:
+            return f"ℹ️ {member.mention} keeps the rank an admin set by hand."
+        target_id = None
+        reason = "no Trial/Raider role"
+    else:
+        clock = _clock_for(member)
+        if clock is None:
+            return f"Skipped {member.mention}: promotion start date not known yet."
+        start, source = clock
+        days = (ranks.utcnow() - start).days
+        is_trial = _is_trial(member)
+        target_id = ranks.rank_for(days, is_trial)
+        if manual is not None:
+            earned_then = ranks.rank_for((manual.when - start).days, is_trial)
+            if not manual.beaten_by(ranks.rank_index(target_id), ranks.rank_index(earned_then)):
+                if RANK_DRY_RUN and _held_rank_ids(member) != ({target_id} - {None}):
+                    print(f"[DRY RUN] {member.name} ({member.id}): kept as is, rank set by hand on {manual.when.date()}")
+                return f"ℹ️ {member.mention} keeps the rank an admin set by hand on {manual.when.date()}."
+        reason = f"{'Trial' if is_trial else 'Raider'}, {days} days since {start.date()}, {source}"
 
+    target = guild.get_role(target_id) if target_id else None
+    if target_id and target is None:
+        print(f"⚠️ Rank role {target_id} does not exist, leaving {member.name} as is")
+        return f"Skipped {member.mention}: rank role `{target_id}` does not exist."
+
+    to_remove = [role for role in current if role != target]
+    to_add = target is not None and target not in current
+    new_name = target.name if target else "no rank"
+    if not to_remove and not to_add:
+        return f"ℹ️ {member.mention} already has **{new_name}** ({reason})."
+
+    old_name = ", ".join(role.name for role in current) or "no rank"
+    prefix = "[DRY RUN] " if RANK_DRY_RUN else ""
+    change = f"{member.name} ({member.id}): {old_name} -> {new_name} ({reason})"
+    if RANK_DRY_RUN:
+        print(f"{prefix}{change}")
+        return f"{prefix}{change}"
+
+    if to_add:
+        await member.add_roles(target)
+    if to_remove:
+        await member.remove_roles(*to_remove)
+    print(f"🎖️ {change}")
+
+    promoted = to_add and all(ranks.rank_index(target.id) > ranks.rank_index(r.id) for r in current)
+    if promoted and channel:
         try:
-            if roles_to_remove:
-                await member.remove_roles(*roles_to_remove)
-            if role_to_assign not in member.roles:
-                await member.add_roles(role_to_assign)
-                await channel.send(f"🎉 {member.mention} has been promoted to **{role_to_assign.name}**! You are less of a scrub now , BOBER KURWA!")
-        except discord.Forbidden:
-            print(f"❌ Missing permissions to assign {role_to_assign.name} to {member.name}")
-        except Exception as e:
-            print(f"⚠️ Error assigning {role_to_assign.name} to {member.name}: {e}")
+            await channel.send(
+                f"🎉 {member.mention} has been promoted to **{target.name}**! "
+                f"You are less of a scrub now , BOBER KURWA!"
+            )
+        except discord.HTTPException as e:
+            print(f"⚠️ Could not announce the promotion of {member.name}: {e}")
+
+    return f"✅ {member.mention}: {old_name} → **{new_name}** ({reason})."
+
+
+@bot.command()
+@commands.has_permissions(administrator=True)
+async def rank_info(ctx, member: discord.Member):
+    """Show a member's promotion clock and next rank: !rank_info @member"""
+    if not _held_checked_ids(member):
+        await ctx.send(f"ℹ️ {member.mention} has no Trial/Raider role, so no rank applies.")
+        return
+    clock = _clock_for(member)
+    if clock is None:
+        await ctx.send(f"ℹ️ The promotion start date of {member.mention} is not known yet.")
+        return
+
+    start, source = clock
+    days = (ranks.utcnow() - start).days
+    is_trial = _is_trial(member)
+
+    def role_name(role_id: int | None) -> str:
+        role = ctx.guild.get_role(role_id) if role_id else None
+        return role.name if role else "no rank"
+
+    lines = [
+        f"**Rank info for {member.mention}** ({'Trial' if is_trial else 'Raider'})",
+        f"• Clock started: **{start.date()}** ({source})",
+        f"• Days counted: **{days}**",
+        f"• Earned rank: **{role_name(ranks.rank_for(days, is_trial))}**",
+    ]
+    if is_trial and days < ranks.TRIAL_HOLD_DAYS:
+        lines.append(f"• Trial hold: **{ranks.TRIAL_HOLD_DAYS - days}** day(s) left")
+    manual = clock_store.manual.get(member.id)
+    if manual is not None:
+        lines.append(f"• Rank set by hand on **{manual.when.date()}**: kept until a higher one is earned")
+    upcoming = ranks.next_rank(days, is_trial)
+    if upcoming:
+        needed, role_id = upcoming
+        lines.append(f"• Next: **{role_name(role_id)}** on **{(start + timedelta(days=needed)).date()}**")
+    await ctx.send("\n".join(lines), allowed_mentions=discord.AllowedMentions.none())
+
+
+@bot.command()
+@commands.has_permissions(administrator=True)
+async def apply_member_roles(ctx, user_id: int):
+    """Immediately recalculate promotion roles for one member by Discord user ID."""
+    guild = bot.get_guild(GUILD_ID)
+    if not guild:
+        await ctx.send("❌ Guild not found.")
+        return
+
+    member = guild.get_member(user_id)
+    if member is None:
+        try:
+            member = await guild.fetch_member(user_id)
+        except discord.NotFound:
+            await ctx.send(f"❌ Member `{user_id}` not found in this server.")
+            return
+
+    channel = guild.get_channel(PROMOTION_CHANNEL_ID)
+    try:
+        async with _rank_lock:
+            if not _clocks_usable or not clock_store.migrated or not await _sync_from_audit_log(guild):
+                await ctx.send("❌ Ranking is not available right now, check the bot's log.")
+                return
+            msg = await _apply_roles_for_member(member, guild, channel)
+        await ctx.send(msg or "No changes made.")
+    except discord.Forbidden:
+        await ctx.send("❌ Missing permissions to change roles for that member.")
+    except Exception as e:
+        await ctx.send(f"❌ Error updating roles: {e}")
+
+
+@bot.command(name="edium_purge")
+@commands.has_permissions(administrator=True)
+async def edium_purge(ctx, state: str = ""):
+    """Turn the auto-delete for the blocked user on or off: !edium_purge on | off | status"""
+    global EDIUM_PURGE_ENABLED
+
+    action = state.lower()
+    if action in ("on", "enable", "enabled"):
+        EDIUM_PURGE_ENABLED = True
+    elif action in ("off", "disable", "disabled"):
+        EDIUM_PURGE_ENABLED = False
+    elif action not in ("", "status"):
+        await ctx.send("❌ Use `!edium_purge on`, `!edium_purge off` or `!edium_purge status`.")
+        return
+
+    state_text = "✅ enabled" if EDIUM_PURGE_ENABLED else "❌ disabled"
+    await ctx.send(f"Auto-delete for <@{EDIUM_USER_ID}> is {state_text} (server-wide).")
+
 
 @bot.command()
 async def test_promotion(ctx):
@@ -670,4 +1156,5 @@ async def test_pickle(ctx):
     await ctx.send(response)
 
 
-bot.run(os.environ['DISCORD_TOKEN'])
+if __name__ == "__main__":
+    bot.run(os.environ['DISCORD_TOKEN'])

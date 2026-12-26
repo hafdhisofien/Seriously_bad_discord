@@ -1,1 +1,6 @@
 .env
+member_join_overrides.json
+member_clocks.json
+member_clocks.json.tmp
+__pycache__/
+*.pyc
