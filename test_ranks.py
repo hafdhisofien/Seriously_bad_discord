@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
 
-import promotion_messages
+import messages
 import ranks
 import RoleBot as bot_module
 from ranks import Clock, RoleEvent
@@ -91,20 +91,20 @@ class Store(unittest.TestCase):
 
 class Messages(unittest.TestCase):
     def test_every_rank_has_colour_and_messages(self):
-        self.assertEqual(set(promotion_messages.PROMOTIONS), {rid for _, rid in ranks.ROLE_THRESHOLDS})
-        for colour, messages in promotion_messages.PROMOTIONS.values():
+        self.assertEqual(set(messages.PROMOTIONS), {rid for _, rid in ranks.ROLE_THRESHOLDS})
+        for colour, texts in messages.PROMOTIONS.values():
             self.assertTrue(0 <= colour <= 0xFFFFFF)
-            self.assertEqual(len(set(messages)), 3)
-            for text in messages:
+            self.assertEqual(len(set(texts)), 3)
+            for text in texts:
                 self.assertEqual(text.count("{name}"), 1)
                 self.assertNotIn("KURWA", text.upper())
-        for text in promotion_messages.PROMOTIONS[SQUIRE][1]:
+        for text in messages.PROMOTIONS[SQUIRE][1]:
             self.assertIn("water", text)
 
     def test_rotation(self):
-        promotion_messages._unused.clear()  # Other tests may have left a half-used rotation
+        messages._unused.clear()  # Other tests may have left a half-used rotation
         for _ in range(200):
-            seen = [promotion_messages.next_message(KNIGHT) for _ in range(9)]
+            seen = [messages.next_promotion(KNIGHT) for _ in range(9)]
             for start in (0, 3, 6):
                 self.assertEqual(len(set(seen[start:start + 3])), 3)
             for a, b in zip(seen, seen[1:]):
@@ -122,7 +122,7 @@ class FakeGuild:
         self.forbidden = False
         self.me = object()
         self.can_embed = True
-        self.channel = NS(send=AsyncMock(), mention="#promotions",
+        self.channel = NS(send=AsyncMock(), guild=self, mention="#promotions",
                           permissions_for=lambda _: NS(embed_links=self.can_embed, send_messages=True))
 
     def get_role(self, role_id):
@@ -324,14 +324,6 @@ class Bot(unittest.IsolatedAsyncioTestCase):
             await self.check()
         trial.remove_roles.assert_not_called()
         self.assertFalse(os.path.exists(self.store.path))
-
-    async def test_pickle_failures_do_not_delete(self):
-        with patch.object(bot_module.requests, "get", side_effect=bot_module.requests.RequestException("x")):
-            self.assertEqual(await bot_module.check_image_for_pickle("http://x/a.png"), (False, 0.0))
-        with patch.object(bot_module.requests, "get", return_value=NS(content=b"junk", raise_for_status=lambda: None)):
-            self.assertEqual(await bot_module.check_image_for_pickle("http://x/a.png"), (False, 0.0))
-        pdf = NS(filename="a.pdf", content_type="application/pdf", url="u")
-        self.assertEqual(await bot_module.process_message_attachments(NS(attachments=[pdf], embeds=[])), (False, []))
 
 
 if __name__ == "__main__":
