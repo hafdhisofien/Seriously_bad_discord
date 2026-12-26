@@ -8,11 +8,13 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
 
+import promotion_messages
 import ranks
 import RoleBot as bot_module
 from ranks import Clock, RoleEvent
 
-RECRUIT, SQUIRE = ranks.ROLE_THRESHOLDS[0][1], ranks.ROLE_THRESHOLDS[1][1]
+RECRUIT, SQUIRE, KNIGHT = [rid for _, rid in ranks.ROLE_THRESHOLDS[:3]]
+LEGEND = ranks.ROLE_THRESHOLDS[-1][1]
 TRIAL, RAIDER = 1, 2
 BOT_ID = 999
 NOW = ranks.utcnow()
@@ -87,16 +89,41 @@ class Store(unittest.TestCase):
                 ranks.ClockStore(path).load()
 
 
+class Messages(unittest.TestCase):
+    def test_every_rank_has_colour_and_messages(self):
+        self.assertEqual(set(promotion_messages.PROMOTIONS), {rid for _, rid in ranks.ROLE_THRESHOLDS})
+        for colour, messages in promotion_messages.PROMOTIONS.values():
+            self.assertTrue(0 <= colour <= 0xFFFFFF)
+            self.assertEqual(len(set(messages)), 3)
+            for text in messages:
+                self.assertEqual(text.count("{name}"), 1)
+                self.assertNotIn("KURWA", text.upper())
+        for text in promotion_messages.PROMOTIONS[SQUIRE][1]:
+            self.assertIn("water", text)
+
+    def test_rotation(self):
+        promotion_messages._unused.clear()  # Other tests may have left a half-used rotation
+        for _ in range(200):
+            seen = [promotion_messages.next_message(KNIGHT) for _ in range(9)]
+            for start in (0, 3, 6):
+                self.assertEqual(len(set(seen[start:start + 3])), 3)
+            for a, b in zip(seen, seen[1:]):
+                self.assertNotEqual(a, b)
+
+
 class FakeGuild:
     def __init__(self):
         self.id = bot_module.GUILD_ID
         self.chunked = True
         self.members = []
         self.roles = [NS(id=TRIAL, name="Trial"), NS(id=RAIDER, name="Raider")]
-        self.roles += [NS(id=rid, name=f"rank{i}") for i, (_, rid) in enumerate(ranks.ROLE_THRESHOLDS)]
+        self.roles += [NS(id=rid, name=f"rank{i}", guild=self) for i, (_, rid) in enumerate(ranks.ROLE_THRESHOLDS)]
         self.audit = []
         self.forbidden = False
-        self.channel = NS(send=AsyncMock())
+        self.me = object()
+        self.can_embed = True
+        self.channel = NS(send=AsyncMock(), mention="#promotions",
+                          permissions_for=lambda _: NS(embed_links=self.can_embed, send_messages=True))
 
     def get_role(self, role_id):
         return next((r for r in self.roles if r.id == role_id), None)
@@ -112,7 +139,7 @@ class FakeGuild:
 
     def member(self, uid, joined, *role_ids):
         m = NS(id=uid, name=f"u{uid}", mention=f"<@{uid}>", bot=False, guild=self,
-               joined_at=joined, roles=[self.get_role(r) for r in role_ids],
+               joined_at=joined, display_avatar=NS(url=f"https://x/{uid}.png"), roles=[self.get_role(r) for r in role_ids],
                add_roles=AsyncMock(), remove_roles=AsyncMock())
         self.members.append(m)
         return m
@@ -160,6 +187,49 @@ class Bot(unittest.IsolatedAsyncioTestCase):
         await bot_module.on_member_update(NS(roles=[]), after)
         after.add_roles.assert_awaited_once_with(self.guild.get_role(RECRUIT))
         self.guild.channel.send.assert_awaited_once()
+
+    async def test_promotion_posts_card_and_pings(self):
+        self.guild.member(7, ago(181), RAIDER, SQUIRE)
+        await self.check()
+        self.guild.channel.send.assert_awaited_once()
+        call = self.guild.channel.send.await_args
+        card = call.kwargs["embed"]
+        self.assertEqual(call.args, ("<@7>",))
+        self.assertEqual(card.title, "Promoted to rank2")
+        self.assertIn("<@7>", card.description)
+        self.assertNotIn("{name}", card.description)
+        self.assertEqual(card.colour.value, 0x0070DD)
+        self.assertEqual(card.thumbnail.url, "https://x/7.png")
+        self.assertEqual(card.footer.text, "181 days served · Next rank: rank3")
+
+    async def test_promotion_without_embed_permission_is_plain_text(self):
+        self.guild.can_embed = False
+        self.guild.member(7, ago(181), RAIDER, SQUIRE)
+        await self.check()
+        call = self.guild.channel.send.await_args
+        self.assertIn("<@7>", call.args[0])
+        self.assertEqual(call.kwargs, {})
+
+    async def test_card_footer_at_the_ends(self):
+        member = self.guild.member(7, ago(1), RAIDER)
+        footer = lambda rid, days: bot_module._promotion_card(
+            member, self.guild.get_role(rid), "{name}", days, False).footer.text
+        self.assertEqual(footer(RECRUIT, 0), "First day · Next rank: rank1")
+        self.assertEqual(footer(RECRUIT, 1), "1 day served · Next rank: rank1")
+        self.assertEqual(footer(LEGEND, 1825), "1,825 days served")
+
+    async def test_preview_command(self):
+        author = self.guild.member(7, ago(1), RAIDER)
+        ctx = NS(guild=self.guild, author=author, send=AsyncMock())
+        await bot_module.test_promotion.callback(ctx)
+        self.assertEqual(len(ctx.send.await_args.kwargs["embeds"]), 8)
+        await bot_module.test_promotion.callback(ctx, rank="Rank1")
+        call = ctx.send.await_args
+        self.assertEqual(len({c.description for c in call.kwargs["embeds"]}), 3)
+        self.assertFalse(call.kwargs["allowed_mentions"].users)
+        await bot_module.test_promotion.callback(ctx, rank="murloc")
+        self.assertIn("Unknown rank", ctx.send.await_args.args[0])
+        self.guild.channel.send.assert_not_called()
 
     async def test_first_run_strips_wrong_squire_silently_and_keeps_raider(self):
         trial = self.guild.member(7, ago(200), TRIAL, SQUIRE)

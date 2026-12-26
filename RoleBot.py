@@ -10,11 +10,13 @@ except ImportError:
     pass
 import asyncio
 import json
+import random
 from discord.ext import commands, tasks
 from datetime import datetime, timedelta, timezone
 from PIL import Image
 import requests
 
+import promotion_messages
 import ranks
 from ranks import ROLE_THRESHOLDS
 
@@ -848,6 +850,24 @@ async def clear_member_start(ctx, member: discord.Member):
     )
 
 
+def _promotion_card(member: discord.Member, role: discord.Role, text: str, days: int, is_trial: bool) -> discord.Embed:
+    """The card announcing that a member reached this rank."""
+    card = discord.Embed(
+        title=f"Promoted to {role.name}",
+        description=text.replace("{name}", member.mention),
+        colour=promotion_messages.PROMOTIONS[role.id][0],
+    )
+    card.set_thumbnail(url=member.display_avatar.url)
+
+    footer = f"{days:,} day{'' if days == 1 else 's'} served" if days > 0 else "First day"
+    upcoming = ranks.next_rank(days, is_trial)
+    next_role = role.guild.get_role(upcoming[1]) if upcoming else None
+    if next_role:
+        footer += f" · Next rank: {next_role.name}"
+    card.set_footer(text=footer)
+    return card
+
+
 async def _apply_roles_for_member(member: discord.Member, guild: discord.Guild, channel: discord.abc.Messageable | None) -> str | None:
     """
     Give one member the rank they have earned. The only place ranks are changed.
@@ -911,10 +931,13 @@ async def _apply_roles_for_member(member: discord.Member, guild: discord.Guild, 
     promoted = to_add and all(ranks.rank_index(target.id) > ranks.rank_index(r.id) for r in current)
     if promoted and channel:
         try:
-            await channel.send(
-                f"🎉 {member.mention} has been promoted to **{target.name}**! "
-                f"You are less of a scrub now , BOBER KURWA!"
-            )
+            text = promotion_messages.next_message(target.id)
+            card = _promotion_card(member, target, text, days, is_trial)
+            if channel.permissions_for(guild.me).embed_links:
+                # Mentions inside a card don't ping, so the member is also named outside it
+                await channel.send(member.mention, embed=card)
+            else:
+                await channel.send(card.description)
         except discord.HTTPException as e:
             print(f"⚠️ Could not announce the promotion of {member.name}: {e}")
 
@@ -1010,16 +1033,40 @@ async def edium_purge(ctx, state: str = ""):
 
 
 @bot.command()
-async def test_promotion(ctx):
-    channel = bot.get_channel(PROMOTION_CHANNEL_ID)
-    if channel:
-        try:
-            await channel.send("✅ Promotion message test successful! <:bobrkurva:1319803021974310942>")
-            await ctx.send("✅ Sent test message to promotion channel.")
-        except Exception as e:
-            await ctx.send(f"❌ Failed to send message: {e}")
+@commands.has_permissions(administrator=True)
+async def test_promotion(ctx, *, rank: str = ""):
+    """Preview the promotion cards here, without pings: !test_promotion, or !test_promotion squire"""
+    names = {}
+    for threshold, role_id in ROLE_THRESHOLDS:
+        role = ctx.guild.get_role(role_id)
+        if role:
+            names[role.name.lower()] = (role, max(threshold, ranks.TRIAL_HOLD_DAYS))
+
+    wanted = rank.strip().lower()
+    if wanted and wanted not in names:
+        await ctx.send(f"❌ Unknown rank. Use one of: {', '.join(role.name for role, _ in names.values())}.")
+        return
+
+    cards = []
+    for role, days in [names[wanted]] if wanted else names.values():
+        messages = promotion_messages.PROMOTIONS[role.id][1]
+        for text in messages if wanted else [random.choice(messages)]:
+            cards.append(_promotion_card(ctx.author, role, text, days, is_trial=False))
+
+    channel = ctx.guild.get_channel(PROMOTION_CHANNEL_ID)
+    if channel is None:
+        note = "⚠️ I can't find the promotion channel, so promotions won't be announced."
+    elif not channel.permissions_for(ctx.guild.me).send_messages:
+        note = f"⚠️ I can't send messages in {channel.mention}, so promotions won't be announced."
+    elif not channel.permissions_for(ctx.guild.me).embed_links:
+        note = f"⚠️ I need the Embed Links permission in {channel.mention}. Until then I'll post plain text there."
     else:
-        await ctx.send("❌ Could not find the promotion channel.")
+        note = f"✅ Preview only. Real promotions are posted in {channel.mention}."
+
+    try:
+        await ctx.send(note, embeds=cards, allowed_mentions=discord.AllowedMentions.none())
+    except discord.Forbidden:
+        await ctx.send(f"{note}\n❌ I need the Embed Links permission in this channel to show the preview.")
 
 
 @bot.command()
