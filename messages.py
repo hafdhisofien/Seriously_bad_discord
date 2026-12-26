@@ -1,4 +1,4 @@
-"""Colour and messages for each rank's promotion card. Edit the wording here; {name} pings the member."""
+"""The wording of every card the bot posts. Edit the text here; {name} becomes the member's mention."""
 import random
 
 # rank role ID -> (card colour, messages)
@@ -53,17 +53,34 @@ PROMOTIONS: dict[int, tuple[int, list[str]]] = {
     ]),
 }
 
-_unused: dict[int, list[str]] = {}
-_last: dict[int, str] = {}
+PICKLE_COLOUR = 0x6B8E23
+PICKLE_MESSAGES = [
+    "{name} tried to sneak a pickle past the raid. It has been kicked from the group.",
+    "{name} pulled a pickle without a ready check. Instant wipe.",
+    "{name} posted a pickle that does not meet the item level requirement for this channel.",
+    "{name} linked **[Soggy Pickle]**. Quality: Poor. Vendored for 1 copper.",
+    "{name} stood in the brine. One pickle down, no battle res.",
+    "The cooking trainer has inspected the dish from {name} and unlearned the recipe. No pickles in here.",
+]
+
+_unused: dict[object, list[str]] = {}
+_last: dict[object, str] = {}
 
 
-def next_message(role_id: int) -> str:
-    """A message for this rank. All of them are used before one repeats, never the same twice in a row."""
-    unused = _unused.setdefault(role_id, [])
+def _rotate(key: object, messages: list[str]) -> str:
+    """All messages are used in random order before one repeats, never the same twice in a row."""
+    unused = _unused.setdefault(key, [])
     if not unused:
-        messages = PROMOTIONS[role_id][1]
         unused.extend(random.sample(messages, len(messages)))
-        if unused[-1] == _last.get(role_id):
+        if unused[-1] == _last.get(key):
             unused[0], unused[-1] = unused[-1], unused[0]
-    _last[role_id] = unused.pop()
-    return _last[role_id]
+    _last[key] = unused.pop()
+    return _last[key]
+
+
+def next_promotion(role_id: int) -> str:
+    return _rotate(role_id, PROMOTIONS[role_id][1])
+
+
+def next_pickle() -> str:
+    return _rotate("pickle", PICKLE_MESSAGES)

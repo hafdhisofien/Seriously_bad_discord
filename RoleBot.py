@@ -1,6 +1,8 @@
 import discord
 import os
 import io
+import tempfile
+import threading
 
 # Load .env so DISCORD_TOKEN and GEMINI_API_KEY are available
 try:
@@ -11,12 +13,15 @@ except ImportError:
 import asyncio
 import json
 import random
+from dataclasses import dataclass
 from discord.ext import commands, tasks
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 from PIL import Image
 import requests
 
-import promotion_messages
+import messages
+import pickle_rules
 import ranks
 from ranks import ROLE_THRESHOLDS
 
@@ -34,27 +39,35 @@ GUILD_ID = 1014861739780755519
 PROMOTION_CHANNEL_ID = 1020680595757596802
 COOKING_CHANNEL_ID = 1451575975035801744  # Channel where pickle images are BANNED
 
-# Pickle detection (WhatAPickle)
-# Long-term: zero-shot alone is weak; train a head with !pickle_teach + finetune, set WHATAPICKLE_HEAD_PATH.
+# Pickle detection (WhatAPickle). When an image counts as a pickle is decided in pickle_rules.py.
 CLIP_ENABLED = True
-PICKLE_CONFIDENCE_THRESHOLD = 0.55  # 0.5 is fine once you use a fine-tuned head
-WHATAPICKLE_HEAD_PATH = "WhatAPickle/output/pickle_head_logreg.pkl"
+PICKLE_HEAD_PATH = os.path.join(BASE_DIR, "pickle_head.pkl")
+MAX_DOWNLOAD_BYTES = 30 * 1024 * 1024  # Bigger files are left alone, so they can't fill the memory
 
-# Save images for future offline training (builds dataset for re-training)
+# Save images for future offline training. The bot's own guesses go to "unreviewed":
+# check them by hand before training, or it learns from its own mistakes.
 SAVE_IMAGES_FOR_TRAINING = True
-TRAINING_SAVE_DIR = "WhatAPickle/data/discord_collected"
-TRAINING_SAVE_MIN_CONFIDENCE = 0.85  # set to 0 to save every image (then curate mislabels by hand)
+TRAINING_SAVE_DIR = os.path.join(BASE_DIR, "WhatAPickle/data/discord_collected")
+TRAINING_SAVE_MAX_SCORE = 0.15  # Non-pickles are only saved when the score is at most this
 
 # Global for lazy-loaded detector
 pickle_detector = None
+_detector_lock = threading.Lock()
 
 # Umor emoji ping: when :Umor: is used, ping this user in the same channel
 UMOR_EMOJI_ID = "1472933034398318614"
 UMOR_USER_ID = 359397805682589698
 
-# Whenever this user posts in the promotion channel, tell him to go to sleep
+# When this user posts in the promotion channel at night, tell them to go to sleep
 SLEEPY_USER_ID = 239089586964267008
 SLEEPY_MESSAGE = "go to sleep lil bro"
+SLEEPY_TIMEZONE = ZoneInfo("Europe/Berlin")  # Central European time, summer time included
+SLEEPY_HOURS = range(0, 6)  # From midnight until 06:00
+
+
+def _is_sleepy_time(now: datetime | None = None) -> bool:
+    return (now or ranks.utcnow()).astimezone(SLEEPY_TIMEZONE).hour in SLEEPY_HOURS
+
 
 # Auto-delete every message this user posts, in every channel of the server
 
@@ -265,26 +278,23 @@ async def _sync_clocks(guild: discord.Guild) -> bool:
 # ========== WHATAPICKLE DETECTOR ==========
 
 def get_pickle_detector():
-    """Lazy load WhatAPickle detector."""
+    """The WhatAPickle detector, loaded on first use. None if it can't be loaded."""
     global pickle_detector
-    if pickle_detector is not None:
+    with _detector_lock:  # Loading it twice at once would need twice the memory
+        if pickle_detector is not None:
+            return pickle_detector
+        try:
+            from pickle_detector.detector import PickleDetector
+            from pickle_detector.prompts import NON_PICKLE_PROMPTS
+            print("🔄 Loading WhatAPickle detector...")
+            pickle_detector = PickleDetector(
+                head_path=PICKLE_HEAD_PATH,
+                non_pickle_prompts=NON_PICKLE_PROMPTS + pickle_rules.EXTRA_NON_PICKLE_PROMPTS,
+            )
+            print(f"✅ WhatAPickle detector loaded on {pickle_detector.device} ({pickle_detector.mode})")
+        except Exception as e:
+            print(f"❌ Could not load the pickle detector: {e}")
         return pickle_detector
-    try:
-        from pickle_detector.detector import PickleDetector
-        print("🔄 Loading WhatAPickle detector...")
-        pickle_detector = PickleDetector(
-            threshold=PICKLE_CONFIDENCE_THRESHOLD,
-            head_path=WHATAPICKLE_HEAD_PATH or None,
-            gemini_api_key=os.environ.get("GEMINI_API_KEY"),
-        )
-        print(f"✅ WhatAPickle detector loaded on {pickle_detector.device} ({pickle_detector.mode})")
-        return pickle_detector
-    except ImportError as e:
-        print(f"❌ WhatAPickle not installed: {e}")
-        return None
-    except Exception as e:
-        print(f"❌ Error loading detector: {e}")
-        return None
 
 
 def unload_pickle_detector():
@@ -295,284 +305,186 @@ def unload_pickle_detector():
         print("🗑️ Pickle detector unloaded")
 
 
-def _save_frame_for_training_sync(frame_pil, is_pickle: bool, score: float, save_dir: str):
-    """Run in thread: save one image to pickle/ or non_pickle/ with unique filename."""
+def _save_frame_for_training_sync(frame_pil, is_pickle: bool, reviewed: bool):
+    """Run in thread: save one image with a unique filename, sorted by label."""
     import hashlib
-    from datetime import datetime
-    subdir = "pickle" if is_pickle else "non_pickle"
-    out_dir = os.path.join(save_dir, subdir)
+    parts = [] if reviewed else ["unreviewed"]
+    out_dir = os.path.join(TRAINING_SAVE_DIR, *parts, "pickle" if is_pickle else "non_pickle")
     os.makedirs(out_dir, exist_ok=True)
-    ts = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
     raw = io.BytesIO()
     frame_pil.save(raw, format="JPEG", quality=90)
     raw = raw.getvalue()
-    h = hashlib.sha256(raw).hexdigest()[:8]
-    name = f"discord_{ts}_{h}.jpg"
+    name = f"discord_{ranks.utcnow():%Y%m%d_%H%M%S}_{hashlib.sha256(raw).hexdigest()[:8]}.jpg"
     path = os.path.join(out_dir, name)
     with open(path, "wb") as f:
         f.write(raw)
     print(f"💾 Saved for training: {path}")
 
 
-def _get_first_frame_from_url_sync(url: str):
-    """Run in thread: download URL (image or video) and return first frame as PIL, or None on failure."""
-    import tempfile
-    try:
-        response = requests.get(url, timeout=15)
-        response.raise_for_status()
-    except Exception as e:
-        print(f"⚠️ Teach: failed to download: {e}")
-        return None
-    is_video = url.lower().endswith(('.mp4', '.webm', '.mov'))
-    if is_video:
+class MediaError(Exception):
+    """The image or video could not be fetched or read."""
+
+
+@dataclass
+class PickleCheck:
+    """Result for one image or video. checked=False means it could not be judged, so it is kept."""
+    name: str
+    checked: bool
+    is_pickle: bool = False
+    trained: float = 0.0
+    generic: float = 0.0
+
+
+def _download_sync(url: str) -> tuple[bytes, str]:
+    """Run in thread: (content, content type). Tries twice, since Discord's file server sometimes times out."""
+    for attempt in range(2):
         try:
-            import cv2
-            with tempfile.NamedTemporaryFile(delete=False, suffix='.mp4') as tmp:
-                tmp.write(response.content)
-                tmp_path = tmp.name
-            cap = cv2.VideoCapture(tmp_path)
-            ret, frame = cap.read()
-            cap.release()
-            os.unlink(tmp_path)
-            if not ret or frame is None:
-                return None
-            frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            return Image.fromarray(frame_rgb)
+            with requests.get(url, timeout=10, stream=True) as response:
+                response.raise_for_status()
+                data = bytearray()
+                for chunk in response.iter_content(64 * 1024):
+                    data += chunk
+                    if len(data) > MAX_DOWNLOAD_BYTES:
+                        raise MediaError("file is too big")
+                return bytes(data), response.headers.get("Content-Type", "").lower()
+        except requests.RequestException as e:
+            if attempt == 1:
+                raise MediaError(f"download failed: {type(e).__name__}") from e
+
+
+def _video_frames(data: bytes) -> list[Image.Image]:
+    import cv2
+    frames = []
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, "clip.mp4")
+        with open(path, "wb") as f:
+            f.write(data)
+        clip = cv2.VideoCapture(path)
+        try:
+            for position in pickle_rules.sample_positions(int(clip.get(cv2.CAP_PROP_FRAME_COUNT))):
+                clip.set(cv2.CAP_PROP_POS_FRAMES, position)
+                ok, frame = clip.read()
+                if ok:
+                    frames.append(Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)))
+        finally:
+            clip.release()
+    return frames
+
+
+def _load_frames_sync(url: str) -> list[Image.Image]:
+    """Run in thread: the image, or frames spread over a GIF or video. Raises MediaError if there are none."""
+    data, content_type = _download_sync(url)
+    try:
+        if content_type.startswith("video/"):
+            frames = _video_frames(data)
+        else:
+            image = Image.open(io.BytesIO(data))
+            frames = []
+            for position in pickle_rules.sample_positions(getattr(image, "n_frames", 1)):
+                image.seek(position)
+                frames.append(image.convert("RGB"))
+    except Exception as e:
+        raise MediaError(f"cannot be read: {type(e).__name__}") from e
+    if not frames:
+        raise MediaError("no frames")
+    return frames
+
+
+def _check_url_sync(name: str, url: str) -> PickleCheck:
+    """Run in thread, so a slow download or check never holds up the rest of the bot."""
+    frames = _load_frames_sync(url)
+    detector = get_pickle_detector()
+    if detector is None:
+        raise MediaError("the pickle detector is not available")
+
+    results = [detector.detect(frame) for frame in frames]
+    verdicts = [pickle_rules.is_pickle(r.finetuned_score, r.zero_shot_score) for r in results]
+    is_pickle = pickle_rules.frames_are_pickle(verdicts)
+    # Report the frame that speaks most for the verdict
+    best = max(range(len(results)), key=lambda i: (verdicts[i], results[i].finetuned_score or 0.0))
+    check = PickleCheck(name, True, is_pickle, results[best].finetuned_score or 0.0, results[best].zero_shot_score or 0.0)
+    print(f"🔍 {name}: trained={check.trained:.0%} generic={check.generic:.0%}, "
+          f"{sum(verdicts)} of {len(frames)} frame(s) | Pickle: {is_pickle}")
+
+    if SAVE_IMAGES_FOR_TRAINING and (is_pickle or check.trained <= TRAINING_SAVE_MAX_SCORE):
+        try:
+            _save_frame_for_training_sync(frames[best], is_pickle, reviewed=False)
+        except OSError as e:
+            print(f"⚠️ Could not save a training image: {e}")
+    return check
+
+
+async def check_for_pickle(name: str, urls: list[str]) -> PickleCheck:
+    """
+    Check one picture or clip, given its URLs in order of preference; the first readable one counts.
+    Any problem gives checked=False. An image that could not be judged is never called a pickle.
+    """
+    for url in urls:
+        try:
+            return await asyncio.to_thread(_check_url_sync, name, url)
+        except MediaError as e:
+            print(f"⚠️ {name} not checked: {e}")
         except Exception as e:
-            print(f"⚠️ Teach: video frame extraction failed: {e}")
-            return None
+            print(f"⚠️ {name} not checked: {type(e).__name__}: {e}")
+    return PickleCheck(name, checked=False)
+
+
+def _media_in_message(message) -> list[tuple[str, list[str]]]:
+    """(name, URLs to try) for every image or video in a message, including GIF picker and link previews."""
+    media = []
+    for att in message.attachments:
+        if (att.content_type or "").startswith(("image/", "video/")):
+            media.append((att.filename, [att.url]))
+    for embed in message.embeds:
+        # Only Discord's own copies: the original link could point anywhere, even inside our server
+        urls = [part.proxy_url for part in (embed.video, embed.image, embed.thumbnail) if part and part.proxy_url]
+        if urls:
+            media.append(("link preview", urls))
+    return media
+
+
+async def check_message_for_pickles(message) -> tuple[bool, list[PickleCheck]]:
+    """(delete it?, results). Only True if every image was checked and every one is a pickle."""
+    checks = [await check_for_pickle(name, urls) for name, urls in _media_in_message(message)]
+    return bool(checks) and all(c.checked and c.is_pickle for c in checks), checks
+
+
+async def _handle_cooking_message(message) -> None:
+    """Delete pickles from the cooking channel and say so."""
+    if not CLIP_ENABLED or message.channel.id != COOKING_CHANNEL_ID:
+        return
+    delete, checks = await check_message_for_pickles(message)
+    if not delete:
+        return
     try:
-        image_data = io.BytesIO(response.content)
-        image = Image.open(image_data).convert("RGB")
-        return image
-    except Exception as e:
-        print(f"⚠️ Teach: image open failed: {e}")
-        return None
+        await message.delete()
+    except discord.NotFound:
+        return  # Already gone
+    except discord.HTTPException as e:
+        print(f"❌ Could not delete a pickle from {message.author.name}: {e}")
+        return
 
-
-async def check_image_for_pickle(image_url: str) -> tuple[bool, float]:
-    """
-    Check if an image contains a pickle using CLIP.
-    For GIFs, checks multiple frames.
-    Returns: (has_pickle: bool, confidence: float)
-    """
-    if not CLIP_ENABLED:
-        return False, 0.0  # Skip check if disabled
-    
+    print(f"🥒 Deleted a pickle from {message.author.name}")
+    card = discord.Embed(
+        title="🥒 Pickle removed",
+        description=messages.next_pickle().replace("{name}", message.author.mention),
+        colour=messages.PICKLE_COLOUR,
+    )
+    certainty = min(c.trained for c in checks)
+    card.set_footer(text=f"Pickle certainty: {certainty:.0%} · Not a pickle? Tell an officer.")
     try:
-        # Download media
-        response = requests.get(image_url, timeout=10)
-        response.raise_for_status()
-        
-        # Check if it's a video (MP4/WebM - Discord converts GIFs to MP4)
-        is_video = image_url.lower().endswith(('.mp4', '.webm', '.mov'))
-        frames_to_check = []
-        
-        if is_video:
-            # For videos (Discord GIFs converted to MP4), extract frames
-            print(f"🎥 Analyzing video/GIF (MP4 format)...")
-            try:
-                import cv2
-                import numpy as np
-                import tempfile
-                
-                # Save video to temp file (opencv needs file path)
-                with tempfile.NamedTemporaryFile(delete=False, suffix='.mp4') as tmp_file:
-                    tmp_file.write(response.content)
-                    tmp_path = tmp_file.name
-                
-                # Open video with opencv
-                cap = cv2.VideoCapture(tmp_path)
-                
-                # Extract first 5 frames
-                frame_count = 0
-                max_frames = 5
-                
-                while frame_count < max_frames:
-                    ret, frame = cap.read()
-                    if not ret:
-                        break
-                    
-                    # Convert BGR (opencv) to RGB (PIL)
-                    frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                    pil_frame = Image.fromarray(frame_rgb)
-                    frames_to_check.append(pil_frame)
-                    frame_count += 1
-                
-                cap.release()
-                
-                # Clean up temp file
-                import os
-                os.unlink(tmp_path)
-                
-                print(f"🎥 Extracted {frame_count} frames from video")
-                
-                if not frames_to_check:
-                    print(f"⚠️ No frames extracted from video")
-                    return False, 0.0
-                    
-            except ImportError:
-                print(f"⚠️ opencv-python not installed - run: pip install opencv-python")
-                return False, 0.0  # Allow if opencv not available
-            except Exception as e:
-                print(f"⚠️ Error extracting video frames: {e}")
-                return False, 0.0
-        else:
-            # Image (GIF, PNG, JPG, etc.)
-            image_data = io.BytesIO(response.content)
-            image = Image.open(image_data)
-            
-            # Check if it's a GIF (animated)
-            is_gif = (image.format == "GIF" and getattr(image, "is_animated", False)) or \
-                     (image_url.lower().endswith('.gif') and getattr(image, "n_frames", 1) > 1)
-            
-            if is_gif:
-                # For GIFs, extract first 5 frames (or all if less than 5)
-                try:
-                    frame_count = min(5, getattr(image, "n_frames", 1))
-                    print(f"🎞️ Analyzing GIF with {frame_count} frames...")
-                    
-                    for frame_idx in range(frame_count):
-                        image.seek(frame_idx)
-                        frame = image.convert("RGB")
-                        frames_to_check.append(frame)
-                except Exception as e:
-                    print(f"⚠️ Error extracting GIF frames: {e}, checking first frame only")
-                    frames_to_check = [image.convert("RGB")]
-            else:
-                # Static image
-                frames_to_check = [image.convert("RGB")]
-        
-        # Load detector in a thread so HF download + model load don't block the event loop
-        detector = await asyncio.to_thread(get_pickle_detector)
-        if detector is None:
-            return False, 0.0
-
-        max_pickle_confidence = 0.0
-        best_frame = None
-        best_result = None
-        is_multi = len(frames_to_check) > 1
-
-        for frame_idx, frame in enumerate(frames_to_check):
-            result = detector.detect(frame)
-            if result.pickle_score > max_pickle_confidence:
-                max_pickle_confidence = result.pickle_score
-                best_frame = frame
-                best_result = result
-            if is_multi:
-                print(f"🔍 Frame {frame_idx + 1}: {result.pickle_score:.2%} pickle confidence")
-            if result.is_pickle:
-                break
-
-        has_pickle = max_pickle_confidence >= detector.threshold
-        if is_multi:
-            print(f"🎞️ Analysis complete: Max confidence {max_pickle_confidence:.2%} | Has pickle: {has_pickle}")
-        else:
-            if best_result and getattr(best_result, "zero_shot_score", None) is not None and getattr(best_result, "finetuned_score", None) is not None:
-                print(f"🔍 Pickle: zero_shot={best_result.zero_shot_score:.2%} finetuned={best_result.finetuned_score:.2%} combined={max_pickle_confidence:.2%} | Has pickle: {has_pickle}")
-            else:
-                print(f"🔍 Pickle detection: {max_pickle_confidence:.2%} confidence | Has pickle: {has_pickle}")
-
-        if SAVE_IMAGES_FOR_TRAINING and best_frame is not None:
-            do_save = False
-            if TRAINING_SAVE_MIN_CONFIDENCE <= 0:
-                do_save = True
-            elif has_pickle and max_pickle_confidence >= TRAINING_SAVE_MIN_CONFIDENCE:
-                do_save = True
-            elif not has_pickle and max_pickle_confidence <= (1 - TRAINING_SAVE_MIN_CONFIDENCE):
-                do_save = True
-            if do_save:
-                asyncio.create_task(asyncio.to_thread(
-                    _save_frame_for_training_sync,
-                    best_frame,
-                    has_pickle,
-                    max_pickle_confidence,
-                    TRAINING_SAVE_DIR,
-                ))
-
-        return has_pickle, max_pickle_confidence
-        
-    except requests.RequestException as e:
-        print(f"⚠️ Failed to download image: {e}")
-        return False, 0.0  # Allow if download fails
-    except Exception as e:
-        print(f"⚠️ Error checking image: {e}")
-        return False, 0.0  # Allow if check fails
+        await _send_card(message.channel, message.author.mention, card)
+    except discord.HTTPException as e:
+        print(f"⚠️ Could not post the pickle message: {e}")
 
 
-async def extract_media_from_embeds(message):
-    """Extract image/video URLs from Discord embeds (GIF picker, Tenor, Giphy, etc.)"""
-    media_urls = []
-    
-    # Check message embeds (from GIF picker)
-    if message.embeds:
-        print(f"🔗 Found {len(message.embeds)} embed(s)")
-        for embed in message.embeds:
-            # Check embed image
-            if embed.image and embed.image.url:
-                print(f"   - Embed image: {embed.image.url}")
-                media_urls.append(("embed_image", embed.image.url))
-            
-            # Check embed video
-            if embed.video and embed.video.url:
-                print(f"   - Embed video: {embed.video.url}")
-                media_urls.append(("embed_video", embed.video.url))
-            
-            # Check embed thumbnail
-            if embed.thumbnail and embed.thumbnail.url:
-                print(f"   - Embed thumbnail: {embed.thumbnail.url}")
-                media_urls.append(("embed_thumbnail", embed.thumbnail.url))
-    
-    return media_urls
-
-
-async def process_message_attachments(message):
-    """Process all image/video attachments in a message for pickle detection"""
-    results = []
-    all_have_pickles = True
-    
-    # Check file attachments
-    if message.attachments:
-        print(f"📎 Found {len(message.attachments)} attachment(s)")
-        for att in message.attachments:
-            print(f"   - {att.filename} | Type: {att.content_type} | URL: {att.url}")
-        
-        # Include both images and videos (Discord converts GIFs to MP4)
-        image_attachments = [
-            att for att in message.attachments 
-            if att.content_type and (
-                att.content_type.startswith('image/') or 
-                att.content_type.startswith('video/')
-            )
-        ]
-        
-        if image_attachments:
-            print(f"✅ Processing {len(image_attachments)} file attachment(s)")
-            
-            for attachment in image_attachments:
-                has_pickle, confidence = await check_image_for_pickle(attachment.url)
-                results.append((attachment.filename, has_pickle, confidence))
-                
-                if not has_pickle:
-                    all_have_pickles = False
-    
-    # Check embeds (GIF picker, Tenor, Giphy)
-    embed_media = await extract_media_from_embeds(message)
-    if embed_media:
-        print(f"✅ Processing {len(embed_media)} embed media")
-        
-        for media_type, media_url in embed_media:
-            has_pickle, confidence = await check_image_for_pickle(media_url)
-            results.append((f"{media_type}", has_pickle, confidence))
-            
-            if not has_pickle:
-                all_have_pickles = False
-    
-    # If no media found at all
-    if not results:
-        return False, []
-    
-    return all_have_pickles, results
+async def _send_card(channel, mention: str, card: discord.Embed) -> None:
+    """Post a card and ping the member, or post its text if cards aren't allowed there."""
+    if channel.permissions_for(channel.guild.me).embed_links:
+        # Mentions inside a card don't ping, so the member is also named outside it
+        await channel.send(mention, embed=card)
+    else:
+        await channel.send(card.description)
 
 
 async def _handle_edium_message(message) -> bool:
@@ -708,8 +620,8 @@ async def on_message(message):
     if await _handle_edium_message(message):
         return
 
-    # Tell the sleepy one to go to bed whenever he posts in the promotion channel
-    if message.channel.id == PROMOTION_CHANNEL_ID and message.author.id == SLEEPY_USER_ID:
+    # Tell the sleepy one to go to bed when they post in the promotion channel at night
+    if message.channel.id == PROMOTION_CHANNEL_ID and message.author.id == SLEEPY_USER_ID and _is_sleepy_time():
         try:
             await message.reply(SLEEPY_MESSAGE)
         except discord.Forbidden:
@@ -726,41 +638,43 @@ async def on_message(message):
         except Exception as e:
             print(f"⚠️ Error sending Umor ping: {e}")
 
-    # Check if message is in the cooking channel (applies to ALL users)
-    if message.channel.id == COOKING_CHANNEL_ID:
-        # Check messages with attachments OR embeds (GIF picker)
-        if (message.attachments or message.embeds) and CLIP_ENABLED:
-            has_pickle_image = False
-            image_results = []
-            
-            try:
-                # Show processing indicator
-                async with message.channel.typing():
-                    has_pickle_image, image_results = await process_message_attachments(message)
-            except Exception as e:
-                print(f"⚠️ Error processing media: {e}")
-                has_pickle_image = False
-            
-            # DELETE message if pickle is detected in image
-            if has_pickle_image:
-                try:
-                    await message.delete()
-                    
-                    # Create funny warning message
-                    warning_text = (
-                        f"🚫 {message.author.mention} tried to sneak in some pickles! "
-                        f"Not on my watch! This is a pickle-free zone! 🥒❌"
-                    )
-                    
-                    await message.channel.send(warning_text)
-                    
-                except discord.Forbidden:
-                    print(f"❌ Missing permissions to delete message from {message.author.name}")
-                except Exception as e:
-                    print(f"⚠️ Error deleting pickle message: {e}")
-    
-    # Process commands (important for bot commands to still work)
+    # Commands first, so they never wait for an image check
     await bot.process_commands(message)
+    await _handle_cooking_message(message)
+
+
+@bot.event
+async def on_message_edit(before, after):
+    """Discord often adds the preview of a GIF or link a moment after the message, as an edit."""
+    if RANK_DRY_RUN or after.author.bot:
+        return
+    if after.embeds and not before.embeds:
+        await _handle_cooking_message(after)
+
+
+@bot.check
+async def _only_in_our_server(ctx) -> bool:
+    """Being an admin of some other server must not give access to this bot's commands."""
+    return ctx.guild is not None and ctx.guild.id == GUILD_ID
+
+
+@bot.event
+async def on_command_error(ctx, error):
+    """Say what went wrong instead of staying silent."""
+    if isinstance(error, commands.CommandNotFound) or ctx.guild is None or ctx.guild.id != GUILD_ID:
+        return
+    if isinstance(error, commands.MissingPermissions):
+        reply = "❌ Only admins can use this command."
+    elif isinstance(error, commands.UserInputError):
+        reply = f"❌ {error}\nUsage: `!{ctx.command.qualified_name} {ctx.command.signature}`"
+    else:
+        print(f"⚠️ Error in !{ctx.command}: {error}")
+        reply = "❌ Something went wrong. Details are in the bot's log."
+    try:
+        await ctx.send(reply, allowed_mentions=discord.AllowedMentions.none())
+    except discord.HTTPException:
+        pass
+
 
 async def _run_rank_check() -> None:
     """Sync every clock, then set every member's rank."""
@@ -855,7 +769,7 @@ def _promotion_card(member: discord.Member, role: discord.Role, text: str, days:
     card = discord.Embed(
         title=f"Promoted to {role.name}",
         description=text.replace("{name}", member.mention),
-        colour=promotion_messages.PROMOTIONS[role.id][0],
+        colour=messages.PROMOTIONS[role.id][0],
     )
     card.set_thumbnail(url=member.display_avatar.url)
 
@@ -931,13 +845,9 @@ async def _apply_roles_for_member(member: discord.Member, guild: discord.Guild, 
     promoted = to_add and all(ranks.rank_index(target.id) > ranks.rank_index(r.id) for r in current)
     if promoted and channel:
         try:
-            text = promotion_messages.next_message(target.id)
+            text = messages.next_promotion(target.id)
             card = _promotion_card(member, target, text, days, is_trial)
-            if channel.permissions_for(guild.me).embed_links:
-                # Mentions inside a card don't ping, so the member is also named outside it
-                await channel.send(member.mention, embed=card)
-            else:
-                await channel.send(card.description)
+            await _send_card(channel, member.mention, card)
         except discord.HTTPException as e:
             print(f"⚠️ Could not announce the promotion of {member.name}: {e}")
 
@@ -1049,8 +959,8 @@ async def test_promotion(ctx, *, rank: str = ""):
 
     cards = []
     for role, days in [names[wanted]] if wanted else names.values():
-        messages = promotion_messages.PROMOTIONS[role.id][1]
-        for text in messages if wanted else [random.choice(messages)]:
+        texts = messages.PROMOTIONS[role.id][1]
+        for text in texts if wanted else [random.choice(texts)]:
             cards.append(_promotion_card(ctx.author, role, text, days, is_trial=False))
 
     channel = ctx.guild.get_channel(PROMOTION_CHANNEL_ID)
@@ -1077,17 +987,15 @@ async def clip_status(ctx):
 
     status = "✅ Loaded in memory" if pickle_detector is not None else "💤 Not loaded (will load on first image)"
     enabled = "✅ Enabled" if CLIP_ENABLED else "❌ Disabled"
-    mode = getattr(pickle_detector, "mode", "—") if pickle_detector else "—"
     save_status = "✅ Saving" if SAVE_IMAGES_FOR_TRAINING else "❌ Off"
 
     await ctx.send(
         f"**Pickle Detection Status:**\n"
         f"• Status: {status}\n"
-        f"• Mode: `{mode}`\n"
         f"• Enabled: {enabled}\n"
-        f"• Threshold: `{PICKLE_CONFIDENCE_THRESHOLD:.0%}`\n"
-        f"• Save for training: {save_status} → `{TRAINING_SAVE_DIR}`\n"
-        f"• **BAN pickles** (deletes images with pickles)\n"
+        f"• Deletes when: trained score ≥ {pickle_rules.MIN_TRAINED:.0%} **and** generic score ≥ {pickle_rules.MIN_GENERIC:.0%}\n"
+        f"• Images that can't be checked are never deleted\n"
+        f"• Save for training: {save_status}\n"
         f"• Target Channel: <#{COOKING_CHANNEL_ID}> (ALL users)"
     )
 
@@ -1124,23 +1032,6 @@ async def clip_preload(ctx):
         await ctx.send("❌ Failed to load detector. Check console for errors.")
 
 
-def _get_first_media_url_from_message(message) -> str | None:
-    """Get first image/video URL from a message (attachments or embeds)."""
-    for att in (message.attachments or []):
-        if att.content_type and (
-            att.content_type.startswith("image/") or att.content_type.startswith("video/")
-        ):
-            return att.url
-    for embed in (message.embeds or []):
-        if embed.image and embed.image.url:
-            return embed.image.url
-        if embed.thumbnail and embed.thumbnail.url:
-            return embed.thumbnail.url
-        if embed.video and embed.video.url:
-            return embed.video.url
-    return None
-
-
 @bot.command()
 @commands.has_permissions(administrator=True)
 async def pickle_teach(ctx, label: str):
@@ -1157,50 +1048,39 @@ async def pickle_teach(ctx, label: str):
     except Exception as e:
         await ctx.send(f"❌ Could not load the replied message: {e}")
         return
-    url = _get_first_media_url_from_message(replied)
-    if not url:
+    media = _media_in_message(replied)
+    if not media:
         await ctx.send("❌ That message has no image or video.")
         return
     await ctx.send("🔄 Downloading and saving for training...")
-    frame = await asyncio.to_thread(_get_first_frame_from_url_sync, url)
-    if frame is None:
-        await ctx.send("❌ Failed to download or decode the image/video.")
+    try:
+        frames = await asyncio.to_thread(_load_frames_sync, media[0][1][0])
+    except MediaError as e:
+        await ctx.send(f"❌ That image or video {e}.")
         return
-    is_pickle = label.lower() == "pickle"
-    await asyncio.to_thread(
-        _save_frame_for_training_sync,
-        frame,
-        is_pickle,
-        0.0,
-        TRAINING_SAVE_DIR,
-    )
-    await ctx.send(f"✅ Saved as **{label}** to `{TRAINING_SAVE_DIR}`. Run finetune then set `WHATAPICKLE_HEAD_PATH` and restart.")
+    await asyncio.to_thread(_save_frame_for_training_sync, frames[0], label.lower() == "pickle", True)
+    await ctx.send(f"✅ Saved as **{label.lower()}** for the next training.")
 
 
 @bot.command()
 async def test_pickle(ctx):
-    """Test pickle detection on attached images"""
-    if not ctx.message.attachments:
+    """Check attached images for pickles without deleting anything"""
+    if not _media_in_message(ctx.message):
         await ctx.send("❌ Please attach an image to test!")
         return
-    
-    await ctx.send("🔍 Analyzing image(s)...")
-    
-    async with ctx.channel.typing():
-        has_pickle, results = await process_message_attachments(ctx.message)
-    
-    if not results:
-        await ctx.send("❌ No valid images found.")
-        return
-    
-    response = "**Pickle Detection Results:**\n"
-    for filename, has_p, confidence in results:
-        emoji = "🚫" if has_p else "✅"
-        status = "WOULD BE DELETED" if has_p else "Safe"
-        response += f"{emoji} `{filename}`: {confidence:.1%} pickle confidence - **{status}**\n"
-    
-    response += f"\n**Overall:** {'Pickles detected! Would be DELETED 🚫' if has_pickle else 'No pickles found! Safe to post ✅'}"
-    await ctx.send(response)
+
+    async with ctx.typing():
+        delete, checks = await check_message_for_pickles(ctx.message)
+
+    lines = ["**Pickle check**"]
+    for c in checks:
+        if not c.checked:
+            lines.append(f"⚠️ `{c.name}`: could not be checked, so it would be kept")
+        else:
+            verdict = "🥒 pickle" if c.is_pickle else "✅ not a pickle"
+            lines.append(f"{verdict} `{c.name}` (trained {c.trained:.0%}, generic {c.generic:.0%})")
+    lines.append(f"In the cooking channel this message would be **{'deleted' if delete else 'kept'}**.")
+    await ctx.send("\n".join(lines))
 
 
 if __name__ == "__main__":
