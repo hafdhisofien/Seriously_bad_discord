@@ -94,7 +94,8 @@ class Messages(unittest.TestCase):
         self.assertEqual(set(messages.PROMOTIONS), {rid for _, rid in ranks.ROLE_THRESHOLDS})
         for colour, texts in messages.PROMOTIONS.values():
             self.assertTrue(0 <= colour <= 0xFFFFFF)
-            self.assertEqual(len(set(texts)), 3)
+            self.assertGreaterEqual(len(texts), 3)
+            self.assertEqual(len(set(texts)), len(texts))
             for text in texts:
                 self.assertEqual(text.count("{name}"), 1)
                 self.assertNotIn("KURWA", text.upper())
@@ -227,6 +228,11 @@ class Bot(unittest.IsolatedAsyncioTestCase):
         call = ctx.send.await_args
         self.assertEqual(len({c.description for c in call.kwargs["embeds"]}), 3)
         self.assertFalse(call.kwargs["allowed_mentions"].users)
+        ctx.send.reset_mock()
+        await bot_module.test_promotion.callback(ctx, rank="rank5")  # Warlord has more than fit in one message
+        shown = [call.kwargs["embeds"] for call in ctx.send.await_args_list]
+        self.assertTrue(all(len(cards) <= 10 for cards in shown))
+        self.assertEqual(len({c.description for cards in shown for c in cards}), 13)
         await bot_module.test_promotion.callback(ctx, rank="murloc")
         self.assertIn("Unknown rank", ctx.send.await_args.args[0])
         self.guild.channel.send.assert_not_called()

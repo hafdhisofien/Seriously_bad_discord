@@ -902,7 +902,9 @@ async def test_promotion(ctx, *, rank: str = ""):
         note = f"✅ Preview only. Real promotions are posted in {channel.mention}."
 
     try:
-        await ctx.send(note, embeds=cards, allowed_mentions=discord.AllowedMentions.none())
+        for start in range(0, len(cards), 10):  # Discord allows 10 cards per message
+            await ctx.send(note if start == 0 else None, embeds=cards[start:start + 10],
+                           allowed_mentions=discord.AllowedMentions.none())
     except discord.Forbidden:
         await ctx.send(f"{note}\n❌ I need the Embed Links permission in this channel to show the preview.")
 
