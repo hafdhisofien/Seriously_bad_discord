@@ -237,16 +237,22 @@ class Cooking(Base):
 class Others(Base):
     async def sleepy(self, night, **kwargs):
         with patch.object(bot_module, "_is_sleepy_time", lambda: night):
-            return await self.post(self.message(**{"author_id": bot_module.SLEEPY_USER_ID,
-                                                   "channel_id": bot_module.PROMOTION_CHANNEL_ID, **kwargs}))
+            return await self.post(self.message(**{"author_id": bot_module.SLEEPY_USER_ID, **kwargs}))
 
     async def test_sleepy_reply_only_at_night(self):
         (await self.sleepy(False)).reply.assert_not_called()
-        m = await self.sleepy(True)
-        m.reply.assert_awaited_once_with(bot_module.SLEEPY_MESSAGE)
-        m.delete.assert_not_called()
+        for channel_id in (bot_module.PROMOTION_CHANNEL_ID, bot_module.COOKING_CHANNEL_ID, 3):
+            m = await self.sleepy(True, channel_id=channel_id)
+            m.reply.assert_awaited_once_with(bot_module.SLEEPY_MESSAGE)
+            m.delete.assert_not_called()
         (await self.sleepy(True, author_id=5)).reply.assert_not_called()
-        (await self.sleepy(True, channel_id=3)).reply.assert_not_called()
+
+    async def test_sleepy_reply_without_permission_is_harmless(self):
+        m = self.message(author_id=bot_module.SLEEPY_USER_ID)
+        m.reply.side_effect = discord.Forbidden(MagicMock(status=403, reason="x"), "x")
+        with patch.object(bot_module, "_is_sleepy_time", lambda: True):
+            await self.post(m)
+        bot_module.bot.process_commands.assert_awaited_once()
 
     async def test_commands_only_in_our_server(self):
         self.assertTrue(await bot_module._only_in_our_server(NS(guild=NS(id=bot_module.GUILD_ID))))

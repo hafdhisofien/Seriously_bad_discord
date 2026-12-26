@@ -58,7 +58,7 @@ _detector_lock = threading.Lock()
 UMOR_EMOJI_ID = "1472933034398318614"
 UMOR_USER_ID = 359397805682589698
 
-# When this user posts in the promotion channel at night, tell them to go to sleep
+# When this user posts anywhere in the server at night, tell them to go to sleep
 SLEEPY_USER_ID = 239089586964267008
 SLEEPY_MESSAGE = "go to sleep lil bro"
 SLEEPY_TIMEZONE = ZoneInfo("Europe/Berlin")  # Central European time, summer time included
@@ -68,16 +68,6 @@ SLEEPY_HOURS = range(0, 6)  # From midnight until 06:00
 def _is_sleepy_time(now: datetime | None = None) -> bool:
     return (now or ranks.utcnow()).astimezone(SLEEPY_TIMEZONE).hour in SLEEPY_HOURS
 
-
-# Auto-delete every message this user posts, in every channel of the server
-
-EDIUM_USER_ID = 140913282767781888
-EDIUM_PURGE_ENABLED = True
-EDIUM_NOTICE = "edium detected, opinion rejected"
-
-# Post the notice at most once per channel per interval, so bursts don't spam the channel
-EDIUM_NOTICE_COOLDOWN_SECONDS = 30
-_edium_last_notice: dict[int, float] = {}
 
 # Ranking only applies to members holding one of these roles.
 # Matched case-insensitively by role name so it survives role ID changes.
@@ -487,38 +477,6 @@ async def _send_card(channel, mention: str, card: discord.Embed) -> None:
         await channel.send(card.description)
 
 
-async def _handle_edium_message(message) -> bool:
-    """
-    Delete a message from the blocked user and post the rejection notice.
-    Returns True when the message was handled (so on_message should stop there).
-    """
-    if not EDIUM_PURGE_ENABLED or message.guild is None or message.author.id != EDIUM_USER_ID:
-        return False
-
-    try:
-        await message.delete()
-    except discord.NotFound:
-        return True
-    except discord.Forbidden:
-        print(f"❌ Missing Manage Messages in #{message.channel} — could not delete edium's message")
-        return True
-    except Exception as e:
-        print(f"⚠️ Error deleting edium's message: {e}")
-        return True
-
-    now = asyncio.get_running_loop().time()
-    if now - _edium_last_notice.get(message.channel.id, 0.0) >= EDIUM_NOTICE_COOLDOWN_SECONDS:
-        _edium_last_notice[message.channel.id] = now
-        try:
-            await message.channel.send(EDIUM_NOTICE)
-        except discord.Forbidden:
-            print(f"❌ Missing permissions to send the edium notice in #{message.channel}")
-        except Exception as e:
-            print(f"⚠️ Error sending edium notice: {e}")
-
-    return True
-
-
 @bot.event
 async def on_ready():
     print(f'{bot.user} is online and watching for promotions.')
@@ -616,12 +574,8 @@ async def on_message(message):
         await bot.process_commands(message)
         return
 
-    # Blocked user: nuke the message everywhere, no commands processed
-    if await _handle_edium_message(message):
-        return
-
-    # Tell the sleepy one to go to bed when they post in the promotion channel at night
-    if message.channel.id == PROMOTION_CHANNEL_ID and message.author.id == SLEEPY_USER_ID and _is_sleepy_time():
+    # Tell the sleepy one to go to bed when they post at night
+    if message.guild is not None and message.author.id == SLEEPY_USER_ID and _is_sleepy_time():
         try:
             await message.reply(SLEEPY_MESSAGE)
         except discord.Forbidden:
@@ -921,25 +875,6 @@ async def apply_member_roles(ctx, user_id: int):
         await ctx.send("❌ Missing permissions to change roles for that member.")
     except Exception as e:
         await ctx.send(f"❌ Error updating roles: {e}")
-
-
-@bot.command(name="edium_purge")
-@commands.has_permissions(administrator=True)
-async def edium_purge(ctx, state: str = ""):
-    """Turn the auto-delete for the blocked user on or off: !edium_purge on | off | status"""
-    global EDIUM_PURGE_ENABLED
-
-    action = state.lower()
-    if action in ("on", "enable", "enabled"):
-        EDIUM_PURGE_ENABLED = True
-    elif action in ("off", "disable", "disabled"):
-        EDIUM_PURGE_ENABLED = False
-    elif action not in ("", "status"):
-        await ctx.send("❌ Use `!edium_purge on`, `!edium_purge off` or `!edium_purge status`.")
-        return
-
-    state_text = "✅ enabled" if EDIUM_PURGE_ENABLED else "❌ disabled"
-    await ctx.send(f"Auto-delete for <@{EDIUM_USER_ID}> is {state_text} (server-wide).")
 
 
 @bot.command()
