@@ -9,11 +9,13 @@ from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
+import numpy as np
 import requests
 from discord.ext import commands
 from PIL import Image
 
 import messages
+import pickle_model
 import pickle_rules
 import RoleBot as bot_module
 
@@ -43,20 +45,24 @@ class Response:
         return (self.data[i:i + size] for i in range(0, len(self.data), size))
 
 
-def verdict(trained, generic):
-    return NS(finetuned_score=trained, zero_shot_score=generic)
-
-
-PICKLE, OLIVE = verdict(0.99, 0.99), verdict(0.49, 0.03)
+PICKLE, OLIVE = 0.99, 0.3
 
 
 class Rules(unittest.TestCase):
-    def test_both_opinions_must_agree(self):
-        self.assertTrue(pickle_rules.is_pickle(0.6, 0.2))
-        self.assertFalse(pickle_rules.is_pickle(0.0, 0.78))  # A real wrong deletion under the old rule
-        self.assertFalse(pickle_rules.is_pickle(0.95, 0.0))
-        self.assertFalse(pickle_rules.is_pickle(None, 0.99))
-        self.assertFalse(pickle_rules.is_pickle(0.99, None))
+    def test_limit(self):
+        self.assertTrue(pickle_rules.is_pickle(pickle_rules.MIN_SCORE))
+        self.assertFalse(pickle_rules.is_pickle(pickle_rules.MIN_SCORE - 0.01))
+        self.assertFalse(pickle_rules.is_pickle(float("nan")))
+
+    def test_model_file_matches_the_code(self):
+        with patch.object(pickle_model, "ImageEncoder"):
+            model = pickle_model.PickleModel(bot_module.PICKLE_MODEL_PATH)
+        model.encoder.encode.return_value = np.ones((6, 512)) / np.sqrt(512)
+        self.assertTrue(0 <= model.score(None) <= 1)
+
+    def test_views_of_odd_shapes(self):
+        for size in ((1, 1), (1000, 3), (300, 200)):
+            self.assertEqual(len(pickle_model.views(Image.new("RGBA", size))), 6)
 
     def test_frames(self):
         self.assertFalse(pickle_rules.frames_are_pickle([]))
@@ -92,7 +98,7 @@ class Base(unittest.IsolatedAsyncioTestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.folder = folder.name
-        self.detector = NS(detect=MagicMock(return_value=PICKLE))
+        self.detector = NS(score=MagicMock(return_value=PICKLE))
         self.get = MagicMock(return_value=Response(picture()))
         self.use(bot_module, "TRAINING_SAVE_DIR", self.folder)
         self.use(bot_module, "RANK_DRY_RUN", False)
@@ -136,7 +142,7 @@ class Cooking(Base):
         self.assertIn("<@5>", m.channel.send.await_args.args[0])
 
     async def test_olives_are_kept(self):
-        self.detector.detect.return_value = OLIVE
+        self.detector.score.return_value = OLIVE
         self.assertKept(await self.post(self.message("image/png")))
 
     async def test_every_failure_keeps_the_message(self):
@@ -153,10 +159,10 @@ class Cooking(Base):
         for name, behaviour in failures.items():
             with self.subTest(name), patch.object(bot_module.requests, "get", MagicMock(**behaviour)):
                 self.assertKept(await self.post(self.message("image/png")))
-        self.detector.detect.assert_not_called()
+        self.detector.score.assert_not_called()
 
     async def test_detector_problems_keep_the_message(self):
-        self.detector.detect.side_effect = RuntimeError("boom")
+        self.detector.score.side_effect = RuntimeError("boom")
         self.assertKept(await self.post(self.message("image/png")))
         self.detector = None
         self.assertKept(await self.post(self.message("image/png")))
@@ -169,7 +175,7 @@ class Cooking(Base):
         self.get.side_effect = [Response(picture()), Response(status=404), Response(status=404)]
         self.assertKept(await self.post(self.message("image/png", "image/png")))
         self.get.side_effect = None
-        self.detector.detect.side_effect = [PICKLE, OLIVE]
+        self.detector.score.side_effect = [PICKLE, OLIVE]
         self.assertKept(await self.post(self.message("image/png", "image/png")))
 
     async def test_text_files_and_other_channels_are_ignored(self):
@@ -180,14 +186,13 @@ class Cooking(Base):
 
     async def test_gif_needs_two_pickle_frames(self):
         self.get.return_value = Response(picture("GIF", 9), "image/gif")
-        self.detector.detect.side_effect = [PICKLE] + [OLIVE] * 4
+        self.detector.score.side_effect = [PICKLE] + [OLIVE] * 4
         self.assertKept(await self.post(self.message("image/gif")))
-        self.detector.detect.side_effect = [OLIVE, PICKLE, PICKLE, OLIVE, OLIVE]
+        self.detector.score.side_effect = [OLIVE, PICKLE, PICKLE, OLIVE, OLIVE]
         (await self.post(self.message("image/gif"))).delete.assert_awaited_once()
 
     async def test_video_is_really_read(self):
         import cv2
-        import numpy as np
         path = os.path.join(self.folder, "v.mp4")
         out = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"mp4v"), 10, (64, 64))
         for i in range(20):
@@ -196,7 +201,7 @@ class Cooking(Base):
         with open(path, "rb") as f:
             self.get.return_value = Response(f.read(), "video/mp4")
         (await self.post(self.message("video/mp4"))).delete.assert_awaited_once()
-        self.assertEqual(self.detector.detect.call_count, 5)
+        self.assertEqual(self.detector.score.call_count, 5)
 
     async def test_previews_only_use_discords_copy(self):
         embed = discord.Embed.from_dict({"thumbnail": {"url": "http://localhost:5432/x", "proxy_url": "https://proxy/x"},
