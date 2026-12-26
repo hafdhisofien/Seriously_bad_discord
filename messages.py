@@ -38,6 +38,17 @@ PROMOTIONS: dict[int, tuple[int, list[str]]] = {
         "{name} is now a Warlord! Three years of war, mostly against the loot table.",
         "Bow to Warlord {name}! Three years in, commands armies, still forgets to bring a flask.",
         "{name} is now a Warlord! The last ones got a whole expansion, and all we remember is the garrison. Do better.",
+        "{name} is now a Warlord! Commands legions, fears no enemy, still dies to trash on the way to the first boss.",
+        "Kneel before Warlord {name}! Or don't. Nobody listens on voice chat anyway.",
+        "{name} is now a Warlord! Three years in, and still asking which boss this is.",
+        "WARLORD {name} HAS ENTERED THE ZONE! Now would someone please click the summoning stone.",
+        "Three years in, {name} makes Warlord! That's three years of \"I'll respec after this pull\".",
+        "{name} is now a Warlord! Feared by enemies, loved by every repair vendor in Azeroth.",
+        "{name} is now a Warlord! Conquered raids, dungeons and the auction house. Still defeated by the jumping part.",
+        "{name} is now a Warlord! Three years of battle scars, all of them from standing in the fire.",
+        "All hail Warlord {name}! Three years of loyal service, rewarded with a red card and no loot.",
+        "{name} is hereby promoted to a Warlord. You have seen many battles, 3 years of seriously bad raiding. "
+        "This is your sanity check, can you do 3 more?",
     ]),
     # Elder
     1382066528421281802: (0xE6CC80, [
