@@ -21,6 +21,7 @@ from PIL import Image
 import requests
 
 import messages
+import pickle_model
 import pickle_rules
 import ranks
 from ranks import ROLE_THRESHOLDS
@@ -39,20 +40,20 @@ GUILD_ID = 1014861739780755519
 PROMOTION_CHANNEL_ID = 1020680595757596802
 COOKING_CHANNEL_ID = 1451575975035801744  # Channel where pickle images are BANNED
 
-# Pickle detection (WhatAPickle). When an image counts as a pickle is decided in pickle_rules.py.
+# Pickle detection: pickle_model.py scores an image, pickle_rules.py decides what counts as a pickle
 CLIP_ENABLED = True
-PICKLE_HEAD_PATH = os.path.join(BASE_DIR, "pickle_head.pkl")
+PICKLE_MODEL_PATH = os.path.join(BASE_DIR, "pickle_model.npz")
 MAX_DOWNLOAD_BYTES = 30 * 1024 * 1024  # Bigger files are left alone, so they can't fill the memory
 
 # Save images for future offline training. The bot's own guesses go to "unreviewed":
 # check them by hand before training, or it learns from its own mistakes.
 SAVE_IMAGES_FOR_TRAINING = True
 TRAINING_SAVE_DIR = os.path.join(BASE_DIR, "WhatAPickle/data/discord_collected")
-TRAINING_SAVE_MAX_SCORE = 0.15  # Non-pickles are only saved when the score is at most this
 
 # Global for lazy-loaded detector
 pickle_detector = None
 _detector_lock = threading.Lock()
+_scoring_lock = threading.Lock()  # One image at a time, to go easy on the shared server
 
 # Umor emoji ping: when :Umor: is used, ping this user in the same channel
 UMOR_EMOJI_ID = "1472933034398318614"
@@ -268,22 +269,16 @@ async def _sync_clocks(guild: discord.Guild) -> bool:
 # ========== WHATAPICKLE DETECTOR ==========
 
 def get_pickle_detector():
-    """The WhatAPickle detector, loaded on first use. None if it can't be loaded."""
+    """The pickle model, loaded on first use. None if it can't be loaded."""
     global pickle_detector
     with _detector_lock:  # Loading it twice at once would need twice the memory
-        if pickle_detector is not None:
-            return pickle_detector
-        try:
-            from pickle_detector.detector import PickleDetector
-            from pickle_detector.prompts import NON_PICKLE_PROMPTS
-            print("🔄 Loading WhatAPickle detector...")
-            pickle_detector = PickleDetector(
-                head_path=PICKLE_HEAD_PATH,
-                non_pickle_prompts=NON_PICKLE_PROMPTS + pickle_rules.EXTRA_NON_PICKLE_PROMPTS,
-            )
-            print(f"✅ WhatAPickle detector loaded on {pickle_detector.device} ({pickle_detector.mode})")
-        except Exception as e:
-            print(f"❌ Could not load the pickle detector: {e}")
+        if pickle_detector is None:
+            try:
+                print("🔄 Loading the pickle detector...")
+                pickle_detector = pickle_model.PickleModel(PICKLE_MODEL_PATH)
+                print("✅ Pickle detector loaded")
+            except Exception as e:
+                print(f"❌ Could not load the pickle detector: {e}")
         return pickle_detector
 
 
@@ -321,8 +316,7 @@ class PickleCheck:
     name: str
     checked: bool
     is_pickle: bool = False
-    trained: float = 0.0
-    generic: float = 0.0
+    score: float = 0.0
 
 
 def _download_sync(url: str) -> tuple[bytes, str]:
@@ -387,16 +381,15 @@ def _check_url_sync(name: str, url: str) -> PickleCheck:
     if detector is None:
         raise MediaError("the pickle detector is not available")
 
-    results = [detector.detect(frame) for frame in frames]
-    verdicts = [pickle_rules.is_pickle(r.finetuned_score, r.zero_shot_score) for r in results]
+    with _scoring_lock:
+        scores = [detector.score(frame) for frame in frames]
+    verdicts = [pickle_rules.is_pickle(score) for score in scores]
     is_pickle = pickle_rules.frames_are_pickle(verdicts)
-    # Report the frame that speaks most for the verdict
-    best = max(range(len(results)), key=lambda i: (verdicts[i], results[i].finetuned_score or 0.0))
-    check = PickleCheck(name, True, is_pickle, results[best].finetuned_score or 0.0, results[best].zero_shot_score or 0.0)
-    print(f"🔍 {name}: trained={check.trained:.0%} generic={check.generic:.0%}, "
-          f"{sum(verdicts)} of {len(frames)} frame(s) | Pickle: {is_pickle}")
+    best = scores.index(max(scores))
+    check = PickleCheck(name, True, is_pickle, scores[best])
+    print(f"🔍 {name}: score {check.score:.0%}, {sum(verdicts)} of {len(frames)} frame(s) | Pickle: {is_pickle}")
 
-    if SAVE_IMAGES_FOR_TRAINING and (is_pickle or check.trained <= TRAINING_SAVE_MAX_SCORE):
+    if SAVE_IMAGES_FOR_TRAINING:
         try:
             _save_frame_for_training_sync(frames[best], is_pickle, reviewed=False)
         except OSError as e:
@@ -460,7 +453,7 @@ async def _handle_cooking_message(message) -> None:
         description=messages.next_pickle().replace("{name}", message.author.mention),
         colour=messages.PICKLE_COLOUR,
     )
-    certainty = min(c.trained for c in checks)
+    certainty = min(c.score for c in checks)
     card.set_footer(text=f"Pickle certainty: {certainty:.0%} · Not a pickle? Tell an officer.")
     try:
         await _send_card(message.channel, message.author.mention, card)
@@ -928,7 +921,7 @@ async def clip_status(ctx):
         f"**Pickle Detection Status:**\n"
         f"• Status: {status}\n"
         f"• Enabled: {enabled}\n"
-        f"• Deletes when: trained score ≥ {pickle_rules.MIN_TRAINED:.0%} **and** generic score ≥ {pickle_rules.MIN_GENERIC:.0%}\n"
+        f"• Deletes at a pickle score of {pickle_rules.MIN_SCORE:.0%} or more\n"
         f"• Images that can't be checked are never deleted\n"
         f"• Save for training: {save_status}\n"
         f"• Target Channel: <#{COOKING_CHANNEL_ID}> (ALL users)"
@@ -1013,7 +1006,7 @@ async def test_pickle(ctx):
             lines.append(f"⚠️ `{c.name}`: could not be checked, so it would be kept")
         else:
             verdict = "🥒 pickle" if c.is_pickle else "✅ not a pickle"
-            lines.append(f"{verdict} `{c.name}` (trained {c.trained:.0%}, generic {c.generic:.0%})")
+            lines.append(f"{verdict} `{c.name}` (score {c.score:.0%})")
     lines.append(f"In the cooking channel this message would be **{'deleted' if delete else 'kept'}**.")
     await ctx.send("\n".join(lines))
 

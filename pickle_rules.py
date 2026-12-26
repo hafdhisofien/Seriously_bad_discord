@@ -1,31 +1,14 @@
-"""When does an image count as a pickle? Tuned to never delete anything else, at the cost of missing some."""
+"""When does an image count as a pickle? Strict on purpose: missing a pickle is better than deleting dinner."""
 
-# Two independent opinions must agree:
-#  - trained: a small model trained on labelled pictures, including real ones from the cooking channel
-#  - generic: CLIP comparing the picture with the text descriptions of pickles and of other things
-MIN_TRAINED = 0.6
-MIN_GENERIC = 0.2
+MIN_SCORE = 0.65
 
 # A GIF or video needs this many of its sampled frames to show a pickle
 SAMPLED_FRAMES = 5
 MIN_PICKLE_FRAMES = 2
 
-# Things the generic model took for pickles in the cooking channel, on top of its own list
-EXTRA_NON_PICKLE_PROMPTS = [
-    "green olives in a bowl", "a bowl of olives", "a photo of olives",
-    "guacamole", "a bowl of guacamole", "mashed avocado", "avocado slices",
-    "nachos with dips", "tortilla chips with guacamole and olives", "a charcuterie plate with ham and olives",
-    "a bowl of ketchup", "red sauce in a bowl", "a dip or sauce in a bowl",
-    "a glass of beer", "grilled skewers on a plate", "edamame", "sushi rolls",
-    "pickled chili peppers", "green beans", "asparagus", "kimchi", "a salad with green leaves",
-]
 
-
-def is_pickle(trained: float | None, generic: float | None) -> bool:
-    """False unless both opinions exist and agree."""
-    if trained is None or generic is None:
-        return False
-    return trained >= MIN_TRAINED and generic >= MIN_GENERIC
+def is_pickle(score: float) -> bool:
+    return score >= MIN_SCORE
 
 
 def frames_are_pickle(verdicts: list[bool]) -> bool:
