@@ -1,8 +1,9 @@
 """Run with: python3 -m unittest test_ranks"""
+import asyncio
 import os
 import tempfile
 import unittest
-from datetime import timedelta
+from datetime import datetime, timedelta
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -17,7 +18,13 @@ RECRUIT, SQUIRE, KNIGHT = [rid for _, rid in ranks.ROLE_THRESHOLDS[:3]]
 LEGEND = ranks.ROLE_THRESHOLDS[-1][1]
 TRIAL, RAIDER = 1, 2
 BOT_ID = 999
-NOW = ranks.utcnow()
+
+
+def berlin(*args):
+    return datetime(*args, tzinfo=ranks.TIMEZONE)
+
+
+NOW = berlin(2026, 6, 15, 20, 30)  # Fixed, so the tests give the same result at any time of day
 
 
 def ago(days):
@@ -53,6 +60,32 @@ class Rules(unittest.TestCase):
 
     def test_rejoin_with_unseen_loss_restarts(self):
         self.assertEqual(ranks.on_gain(Clock(ago(400), "x"), NOW, True, "y", joined_at=ago(1)).start, NOW)
+
+
+class PromotionHour(unittest.TestCase):
+    def test_same_date_counts_together_from_the_promotion_hour(self):
+        for start in (berlin(2024, 1, 1, 0, 5), berlin(2024, 1, 1, 13, 0), berlin(2024, 1, 1, 22, 48)):
+            self.assertEqual(ranks.days_served(start, berlin(2026, 12, 31, 19, 59, 59)), 1094)
+            self.assertEqual(ranks.days_served(start, berlin(2026, 12, 31, 20, 0)), 1095)
+            self.assertEqual(ranks.days_served(start, berlin(2027, 1, 1, 19, 59)), 1095)
+
+    def test_first_day_and_before_the_start(self):
+        for hour in (0, 10, 21):
+            start = berlin(2026, 3, 1, hour)
+            self.assertEqual(ranks.days_served(start, start), 0)
+            self.assertEqual(ranks.days_served(start, start - timedelta(seconds=1)), -1)
+
+    def test_summer_time_does_not_move_the_date(self):
+        start = berlin(2026, 1, 10, 23, 30)
+        self.assertEqual(ranks.days_served(start, berlin(2026, 7, 9, 20, 0)), 180)
+        self.assertEqual(ranks.days_served(start, berlin(2026, 7, 9, 19, 59)), 179)
+
+    def test_loop_runs_at_eight_german_time_all_year(self):
+        loop = bot_module.update_roles
+        for day in ((2026, 12, 29), (2026, 7, 1), (2026, 3, 29), (2026, 10, 25)):
+            due = berlin(*day, 20)
+            self.assertEqual(loop._get_next_sleep_time(berlin(*day, 9)), due)
+            self.assertEqual(loop._get_next_sleep_time(berlin(*day, 20, 1)).date(), due.date() + timedelta(days=1))
 
 
 class Replay(unittest.TestCase):
@@ -132,6 +165,9 @@ class FakeGuild:
     def get_channel(self, _):
         return self.channel
 
+    def get_member(self, uid):
+        return next((m for m in self.members if m.id == uid), None)
+
     async def audit_logs(self, **_):
         if self.forbidden:
             raise discord.Forbidden(MagicMock(status=403, reason="x"), "x")
@@ -157,8 +193,13 @@ class Bot(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(self.dir.cleanup)
         self.guild = FakeGuild()
         self.store = ranks.ClockStore(os.path.join(self.dir.name, "c.json"))
+        self.now = NOW
+        clock = patch.object(ranks, "utcnow", lambda: self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
         for name, value in {"clock_store": self.store, "_clocks_usable": True, "MEMBER_JOIN_OVERRIDES": {},
-                            "RANK_DRY_RUN": False, "bot": NS(get_guild=lambda _: self.guild, user=NS(id=BOT_ID))}.items():
+                            "RANK_DRY_RUN": False, "ROLE_LOSS_WAIT_SECONDS": 0, "RANK_CHECK_RETRY_SECONDS": 0,
+                            "bot": NS(get_guild=lambda _: self.guild, user=NS(id=BOT_ID))}.items():
             p = patch.object(bot_module, name, value)
             p.start()
             self.addCleanup(p.stop)
@@ -322,6 +363,74 @@ class Bot(unittest.IsolatedAsyncioTestCase):
         self.store.clocks[7] = Clock(ago(400), "x")
         await self.check()  # absent: marked as lost
         self.assertIsNotNone(self.store.clocks[7].lost_at)
+
+    async def test_everyone_due_today_is_promoted_together(self):
+        early = self.guild.member(7, berlin(2025, 12, 17, 1, 0), RAIDER, SQUIRE)
+        late = self.guild.member(8, berlin(2025, 12, 17, 23, 0), RAIDER, SQUIRE)
+        tomorrow = self.guild.member(9, berlin(2025, 12, 18, 0, 30), RAIDER, SQUIRE)
+        self.now = berlin(2026, 6, 15, 19, 59)
+        await self.check()
+        self.untouched(early)
+        self.untouched(late)
+        self.now = berlin(2026, 6, 15, 20, 0)
+        await self.check()
+        early.add_roles.assert_awaited_once_with(self.guild.get_role(KNIGHT))
+        late.add_roles.assert_awaited_once_with(self.guild.get_role(KNIGHT))
+        self.untouched(tomorrow)
+        self.assertEqual(self.guild.channel.send.await_count, 2)
+
+    async def test_restart_in_the_day_holds_missed_promotions_but_cleans_up(self):
+        missed = self.guild.member(7, berlin(2025, 12, 17, 12, 0), RAIDER, SQUIRE)
+        left_team = self.guild.member(8, ago(95), SQUIRE)
+        self.now = berlin(2026, 6, 16, 3, 0)
+        await bot_module._startup_rank_check()
+        self.untouched(missed)
+        left_team.remove_roles.assert_awaited_once_with(self.guild.get_role(SQUIRE))
+        self.guild.channel.send.assert_not_called()
+        self.now = berlin(2026, 6, 16, 20, 0)
+        await self.check()
+        missed.add_roles.assert_awaited_once_with(self.guild.get_role(KNIGHT))
+
+    async def test_restart_the_same_evening_catches_up(self):
+        missed = self.guild.member(7, berlin(2025, 12, 17, 12, 0), RAIDER, SQUIRE)
+        self.now = berlin(2026, 6, 15, 23, 0)
+        await bot_module._startup_rank_check()
+        missed.add_roles.assert_awaited_once_with(self.guild.get_role(KNIGHT))
+
+    async def lose_raider(self, member):
+        """The member's last Trial/Raider role was just taken."""
+        self.store.migrated = True
+        self.now = berlin(2026, 6, 15, 11, 0)
+        await bot_module.on_member_update(NS(roles=[self.guild.get_role(RAIDER)]), member)
+        self.untouched(member)  # Not straight away
+        return list(bot_module._pending_losses)
+
+    async def test_rank_goes_shortly_after_losing_raider(self):
+        member = self.guild.member(7, ago(95), SQUIRE)
+        await asyncio.gather(*await self.lose_raider(member))
+        member.remove_roles.assert_awaited_once_with(self.guild.get_role(SQUIRE))
+        self.guild.channel.send.assert_not_called()
+        self.assertFalse(bot_module._pending_losses)
+
+    async def test_misclick_keeps_the_rank(self):
+        member = self.guild.member(7, ago(95), SQUIRE)
+        tasks = await self.lose_raider(member)
+        member.roles.append(self.guild.get_role(RAIDER))
+        await asyncio.gather(*tasks)
+        self.untouched(member)
+
+    async def test_losing_raider_without_audit_log_changes_nothing(self):
+        self.guild.forbidden = True
+        member = self.guild.member(7, ago(95), SQUIRE)
+        await asyncio.gather(*await self.lose_raider(member))
+        self.untouched(member)
+
+    async def test_daily_check_tries_again_when_discord_fails(self):
+        member = self.guild.member(7, ago(181), RAIDER, SQUIRE)
+        member.add_roles.side_effect = [RuntimeError("Discord is down"), None]
+        await bot_module.update_roles.coro()
+        self.assertEqual(member.add_roles.await_count, 2)
+        self.guild.channel.send.assert_awaited_once()
 
     async def test_dry_run_touches_nothing(self):
         trial = self.guild.member(7, ago(200), TRIAL, SQUIRE)
