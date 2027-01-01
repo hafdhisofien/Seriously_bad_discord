@@ -2,5 +2,6 @@
 member_join_overrides.json
 member_clocks.json
 member_clocks.json.tmp
+*.mp4
 __pycache__/
 *.pyc
