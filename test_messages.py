@@ -102,6 +102,7 @@ class Base(unittest.IsolatedAsyncioTestCase):
         self.get = MagicMock(return_value=Response(picture()))
         self.use(bot_module, "TRAINING_SAVE_DIR", self.folder)
         self.use(bot_module, "RANK_DRY_RUN", False)
+        self.use(bot_module, "CLIP_ENABLED", True)  # Tested even while it is switched off
         self.use(bot_module, "get_pickle_detector", lambda: self.detector)
         self.use(bot_module.requests, "get", self.get)
         self.use(bot_module.bot, "process_commands", AsyncMock())
@@ -136,6 +137,11 @@ class Cooking(Base):
         self.assertEqual(call.args, ("<@5>",))
         self.assertIn("<@5>", call.kwargs["embed"].description)
         self.assertIn("99%", call.kwargs["embed"].footer.text)
+
+    async def test_switched_off_leaves_everything_alone(self):
+        self.use(bot_module, "CLIP_ENABLED", False)
+        self.assertKept(await self.post(self.message("image/png")))
+        self.get.assert_not_called()
 
     async def test_plain_text_without_embed_permission(self):
         m = await self.post(self.message("image/png", embed_links=False))
