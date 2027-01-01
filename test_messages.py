@@ -102,6 +102,7 @@ class Base(unittest.IsolatedAsyncioTestCase):
         self.get = MagicMock(return_value=Response(picture()))
         self.use(bot_module, "TRAINING_SAVE_DIR", self.folder)
         self.use(bot_module, "RANK_DRY_RUN", False)
+        self.use(bot_module, "BRUV_CLIP_PATH", os.path.join(self.folder, "clip.mp4"))  # Doesn't exist by default
         self.use(bot_module, "CLIP_ENABLED", True)  # Tested even while it is switched off
         self.use(bot_module, "get_pickle_detector", lambda: self.detector)
         self.use(bot_module.requests, "get", self.get)
@@ -278,6 +279,21 @@ class Others(Base):
             m.reply.assert_awaited_once_with(bot_module.BRUV_MESSAGE)
             (await self.bruv(day, 23)).reply.assert_not_called()
         (await self.post(self.message(author_id=5))).reply.assert_not_called()
+
+    async def test_bruv_reply_has_the_clip(self):
+        self.use(bot_module, "_bruv_replied_on", None)
+        with open(bot_module.BRUV_CLIP_PATH, "wb") as f:
+            f.write(b"clip")
+        m = await self.bruv(15, 12)
+        self.assertEqual(m.reply.await_args.args, (bot_module.BRUV_MESSAGE,))
+        self.assertEqual(m.reply.await_args.kwargs["file"].filename, "clip.mp4")
+
+        m = self.message(author_id=bot_module.BRUV_USER_ID)
+        m.reply.side_effect = [discord.Forbidden(MagicMock(status=403, reason="x"), "no files here"), None]
+        self.use(bot_module, "_bruv_replied_on", None)
+        await self.post(m)
+        self.assertEqual(m.reply.await_args.kwargs, {})  # Only the text, and that counts for today
+        self.assertIsNotNone(bot_module._bruv_replied_on)
 
     async def test_bruv_reply_without_permission_is_harmless(self):
         self.use(bot_module, "_bruv_replied_on", None)

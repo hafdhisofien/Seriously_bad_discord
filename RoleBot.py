@@ -66,6 +66,7 @@ SLEEPY_HOURS = range(0, 6)  # From midnight until 06:00
 # The first message of the day from this user, anywhere in the server, gets this reply
 BRUV_USER_ID = 138995976202354688
 BRUV_MESSAGE = "shut up bruv"
+BRUV_CLIP_PATH = os.path.join(BASE_DIR, "shut up bruv.mp4")  # Not in git. Without it, only the text is sent
 _bruv_replied_on = None  # German date of the last reply. A restart forgets it
 
 
@@ -635,6 +636,17 @@ async def on_member_remove(member):
             print(f"⚠️ Could not save {clock_store.path}: {e}")
 
 
+async def _reply_with_clip(message, text: str, clip_path: str) -> None:
+    """Reply with the text and the clip, or only the text if the clip can't be sent."""
+    if os.path.exists(clip_path):
+        try:
+            await message.reply(text, file=discord.File(clip_path))
+            return
+        except discord.HTTPException as e:
+            print(f"⚠️ Could not send {os.path.basename(clip_path)}, sending only the text: {e}")
+    await message.reply(text)
+
+
 @bot.event
 async def on_message(message):
     global _bruv_replied_on
@@ -659,7 +671,7 @@ async def on_message(message):
     if message.guild is not None and message.author.id == BRUV_USER_ID and _bruv_replied_on != today:
         previous, _bruv_replied_on = _bruv_replied_on, today  # Set first, so two quick messages get one reply
         try:
-            await message.reply(BRUV_MESSAGE)
+            await _reply_with_clip(message, BRUV_MESSAGE, BRUV_CLIP_PATH)
         except discord.Forbidden:
             _bruv_replied_on = previous  # Try again at their next message
             print(f"❌ Missing permissions to reply in #{message.channel.name}")
