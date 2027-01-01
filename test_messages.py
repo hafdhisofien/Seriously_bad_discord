@@ -265,6 +265,19 @@ class Others(Base):
             await self.post(m)
         bot_module.bot.process_commands.assert_awaited_once()
 
+    async def test_bruv_reply_to_every_message_everywhere(self):
+        for channel_id in (bot_module.PROMOTION_CHANNEL_ID, bot_module.COOKING_CHANNEL_ID, 3):
+            m = await self.post(self.message(author_id=bot_module.BRUV_USER_ID, channel_id=channel_id))
+            m.reply.assert_awaited_once_with(bot_module.BRUV_MESSAGE)
+            m.delete.assert_not_called()
+        (await self.post(self.message(author_id=5))).reply.assert_not_called()
+
+    async def test_bruv_reply_without_permission_is_harmless(self):
+        m = self.message(author_id=bot_module.BRUV_USER_ID)
+        m.reply.side_effect = discord.Forbidden(MagicMock(status=403, reason="x"), "x")
+        await self.post(m)
+        bot_module.bot.process_commands.assert_awaited_once()
+
     async def test_commands_only_in_our_server(self):
         self.assertTrue(await bot_module._only_in_our_server(NS(guild=NS(id=bot_module.GUILD_ID))))
         self.assertFalse(await bot_module._only_in_our_server(NS(guild=NS(id=1))))

@@ -63,6 +63,10 @@ SLEEPY_USER_ID = 239089586964267008
 SLEEPY_MESSAGE = "go to sleep lil bro"
 SLEEPY_HOURS = range(0, 6)  # From midnight until 06:00
 
+# Every message from this user, anywhere in the server, gets this reply
+BRUV_USER_ID = 138995976202354688
+BRUV_MESSAGE = "shut up bruv"
+
 
 def _is_sleepy_time(now: datetime | None = None) -> bool:
     return (now or ranks.utcnow()).astimezone(ranks.TIMEZONE).hour in SLEEPY_HOURS
@@ -648,6 +652,14 @@ async def on_message(message):
             print(f"❌ Missing permissions to reply in #{message.channel.name}")
         except Exception as e:
             print(f"⚠️ Error sending sleepy reply: {e}")
+
+    if message.guild is not None and message.author.id == BRUV_USER_ID:
+        try:
+            await message.reply(BRUV_MESSAGE)
+        except discord.Forbidden:
+            print(f"❌ Missing permissions to reply in #{message.channel.name}")
+        except Exception as e:
+            print(f"⚠️ Error sending bruv reply: {e}")
 
     # When :Umor: emoji is used, ping Umor in this channel
     if UMOR_EMOJI_ID in message.content:
