@@ -1,6 +1,7 @@
 """Promotion rules and per-member clocks. No Discord calls, so this can be unit tested."""
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -17,7 +18,8 @@ ROLE_THRESHOLDS = [
 ]
 
 TRIAL_HOLD_DAYS = 30  # A Trial has no rank at all before this
-LOST_ROLE_GRACE = timedelta(days=7)  # Losing the role for longer restarts a returning Trial's clock
+LOST_ROLE_GRACE = timedelta(days=7)  # A longer break is not counted, and restarts a returning Trial's clock
+BREAK_NOTE = ", breaks not counted"
 AUDIT_WINDOW = timedelta(days=45)  # How far back Discord keeps audit log entries
 TIMEZONE = ZoneInfo("Europe/Berlin")  # Central European time, summer time included
 PROMOTION_HOUR = 20  # Everyone due on a date is promoted together at this hour
@@ -41,6 +43,22 @@ def days_served(start: datetime, now: datetime) -> int:
         return -1
     days = (local_date(now) - local_date(start)).days
     return max(days if is_promotion_time(now) else days - 1, 0)
+
+
+def parse_served(text: str) -> int | None:
+    """Days in a length of time such as 14m, 1y6m or 200d, or None if it isn't one."""
+    match = re.fullmatch(r"(?:(\d{1,4})y)?(?:(\d{1,4})m)?(?:(\d{1,5})d)?", re.sub(r"\s", "", text).lower())
+    if not match or not any(match.groups()):
+        return None
+    years, months, days = (int(part or 0) for part in match.groups())
+    years, months = years + months // 12, months % 12
+    return years * 365 + months * 30 + days  # Same lengths as ROLE_THRESHOLDS
+
+
+def start_for(days: int, now: datetime) -> datetime:
+    """The start date with which exactly this many days are counted now."""
+    day = local_date(now) - timedelta(days=days if is_promotion_time(now) else days + 1)
+    return datetime(day.year, day.month, day.day, tzinfo=timezone.utc)
 
 
 def _threshold(days: int, is_trial: bool) -> int:
@@ -75,6 +93,14 @@ class Clock:
     start: datetime
     source: str
     lost_at: datetime | None = None
+    had_rank: int | None = None  # rank_index before their last break: getting it back is no news
+
+
+def after_break(start: datetime, lost_at: datetime | None, when: datetime) -> datetime:
+    """The start date moved forward by the time without a role, so that time is not counted."""
+    if lost_at is None or when - lost_at <= LOST_ROLE_GRACE:
+        return start
+    return start + (when - lost_at)
 
 
 def on_gain(clock: Clock | None, when: datetime, is_trial: bool, source: str,
@@ -90,14 +116,19 @@ def on_gain(clock: Clock | None, when: datetime, is_trial: bool, source: str,
             restart = joined_at is not None and joined_at > clock.start
         if restart:
             return Clock(when, source)
-    return Clock(clock.start, clock.source)
+    start = after_break(clock.start, clock.lost_at, when)
+    moved = start != clock.start and not clock.source.endswith(BREAK_NOTE)
+    had_rank = clock.had_rank
+    if had_rank is None and clock.lost_at is not None:  # Not noted at the time: what a Raider had earned
+        had_rank = rank_index(rank_for(days_served(clock.start, clock.lost_at), False))
+    return Clock(start, clock.source + BREAK_NOTE if moved else clock.source, had_rank=had_rank)
 
 
-def on_loss(clock: Clock | None, when: datetime) -> Clock | None:
+def on_loss(clock: Clock | None, when: datetime, had_rank: int | None = None) -> Clock | None:
     """The member lost their last Trial/Raider role."""
     if clock is None or clock.lost_at is not None:
         return clock
-    return Clock(clock.start, clock.source, when)
+    return Clock(clock.start, clock.source, when, had_rank)
 
 
 @dataclass
@@ -189,6 +220,7 @@ class ClockStore:
                 datetime.fromisoformat(c["start"]),
                 c["source"],
                 datetime.fromisoformat(c["lost_at"]) if c.get("lost_at") else None,
+                c.get("had_rank"),
             )
             for uid, c in raw["clocks"].items()
         }
@@ -210,6 +242,7 @@ class ClockStore:
                     "start": c.start.isoformat(),
                     "source": c.source,
                     "lost_at": c.lost_at.isoformat() if c.lost_at else None,
+                    "had_rank": c.had_rank,
                 }
                 for uid, c in self.clocks.items()
             },

@@ -49,10 +49,37 @@ class Rules(unittest.TestCase):
         self.assertEqual(ranks.next_rank(30, True), (90, SQUIRE))
         self.assertIsNone(ranks.next_rank(5000, False))
 
-    def test_returning_trial_restarts_but_raider_keeps(self):
+    def test_returning_trial_restarts_but_raider_continues(self):
         old = Clock(ago(400), "x", lost_at=ago(100))
         self.assertEqual(ranks.on_gain(old, NOW, True, "y").start, NOW)
-        self.assertEqual(ranks.on_gain(old, NOW, False, "y").start, ago(400))
+        back = ranks.on_gain(old, NOW, False, "y")
+        self.assertEqual(ranks.days_served(back.start, NOW), 300)
+        self.assertEqual((back.source, back.lost_at), ("x" + ranks.BREAK_NOTE, None))
+
+    def test_breaks_add_up(self):
+        events = [RoleEvent(ago(300), set(), {RAIDER}), RoleEvent(ago(250), {RAIDER}, set()),
+                  RoleEvent(ago(100), set(), {RAIDER}), RoleEvent(ago(80), {RAIDER}, set())]
+        clock = ranks.replay(events, {RAIDER}, {TRIAL}, Clock(ago(400), "x"))
+        self.assertEqual(ranks.days_served(clock.start, NOW), 330)
+        self.assertEqual(clock.source, "x" + ranks.BREAK_NOTE)
+
+    def test_break_limit_is_seven_days(self):
+        for days, counted in ((7, 400), (8, 392)):
+            back = ranks.on_gain(Clock(ago(400), "x", lost_at=ago(days)), NOW, False, "y")
+            self.assertEqual(ranks.days_served(back.start, NOW), counted)
+
+    def test_parse_served(self):
+        good = {"14m": 425, "1y2m": 425, "1Y 2M": 425, "12m": 365, "24m": 730, "3m": 90, "6m": 180,
+                "200d": 200, "1y6m10d": 555, "0d": 0}
+        for text, days in good.items():
+            self.assertEqual(ranks.parse_served(text), days, text)
+        for text in ("", " ", "14", "abc", "2m1y", "-3m", "1.5y", "2024-01-01", "99999y"):
+            self.assertIsNone(ranks.parse_served(text), text)
+
+    def test_start_for_counts_exactly(self):
+        for now in (berlin(2026, 6, 15, 0, 10), berlin(2026, 6, 15, 19, 59), NOW, berlin(2026, 12, 15, 23, 59)):
+            for days in (0, 90, 425):
+                self.assertEqual(ranks.days_served(ranks.start_for(days, now), now), days)
 
     def test_short_gap_keeps_clock(self):
         clock = ranks.on_gain(Clock(ago(400), "x", lost_at=ago(3)), NOW, True, "y")
@@ -198,6 +225,7 @@ class Bot(unittest.IsolatedAsyncioTestCase):
         clock.start()
         self.addCleanup(clock.stop)
         for name, value in {"clock_store": self.store, "_clocks_usable": True, "MEMBER_JOIN_OVERRIDES": {},
+                            "MEMBER_JOIN_OVERRIDES_FILE": os.path.join(self.dir.name, "o.json"),
                             "RANK_DRY_RUN": False, "ROLE_LOSS_WAIT_SECONDS": 0, "RANK_CHECK_RETRY_SECONDS": 0,
                             "bot": NS(get_guild=lambda _: self.guild, user=NS(id=BOT_ID))}.items():
             p = patch.object(bot_module, name, value)
@@ -431,6 +459,173 @@ class Bot(unittest.IsolatedAsyncioTestCase):
         await bot_module.update_roles.coro()
         self.assertEqual(member.add_roles.await_count, 2)
         self.guild.channel.send.assert_awaited_once()
+
+    def counted(self, uid):
+        start = bot_module.MEMBER_JOIN_OVERRIDES.get(uid) or self.store.clocks[uid].start
+        return ranks.days_served(start, self.now)
+
+    async def test_returning_raider_continues_where_they_stopped(self):
+        self.store.migrated = True
+        self.store.clocks[7] = Clock(ago(1095), "x", lost_at=ago(600))
+        member = self.guild.member(7, ago(1095), RAIDER)
+        await bot_module.on_member_update(NS(roles=[]), member)
+        self.assertEqual(self.counted(7), 495)
+        await self.check()
+        self.assertEqual(self.counted(7), 495)  # Not deducted a second time
+        self.assertEqual({c.args[0].name for c in member.add_roles.await_args_list}, {"rank3"})
+
+    async def test_return_while_offline(self):
+        self.store.migrated = True
+        self.store.clocks[7] = Clock(ago(400), "x", lost_at=ago(40))
+        self.guild.member(7, ago(400), RAIDER)
+        self.guild.grant(7, RAIDER, ago(10))
+        for _ in range(2):
+            await self.check()
+            self.assertEqual(self.counted(7), 370)
+
+    async def test_whole_break_while_offline(self):
+        self.store.migrated = True
+        self.store.audit_seen = ago(41)
+        self.store.clocks[7] = Clock(ago(400), "x")
+        self.store.clocks[8] = Clock(ago(400), "x")
+        bot_module.MEMBER_JOIN_OVERRIDES[8] = ago(300)
+        for uid in (7, 8):
+            self.guild.member(uid, ago(400), RAIDER)
+            self.guild.grant(uid, None, ago(40), removed=[RAIDER])
+            self.guild.grant(uid, RAIDER, ago(10))
+        for _ in range(2):
+            await self.check()
+            self.assertEqual((self.counted(7), self.counted(8)), (370, 270))
+
+    async def test_loss_while_offline_uses_the_real_date(self):
+        self.store.migrated = True
+        self.store.audit_seen = ago(41)
+        self.store.clocks = {7: Clock(ago(400), "x"), 8: Clock(ago(400), "x")}
+        self.guild.member(7, ago(400))
+        for uid in (7, 8):  # 8 has left the server
+            self.guild.grant(uid, None, ago(20), removed=[RAIDER])
+        await self.check()
+        self.assertEqual((self.store.clocks[7].lost_at, self.store.clocks[8].lost_at), (ago(20), NOW))
+
+    async def test_admin_start_date_pauses_too(self):
+        self.store.migrated = True
+        for uid, role in ((7, RAIDER), (8, TRIAL)):
+            self.store.clocks[uid] = Clock(ago(1000), "x", lost_at=ago(50))
+            bot_module.MEMBER_JOIN_OVERRIDES[uid] = ago(200)
+        await bot_module.on_member_update(NS(roles=[]), self.guild.member(7, ago(1000), RAIDER))  # Live
+        self.guild.member(8, ago(1000), TRIAL)
+        await self.check()  # Found by the daily check
+        self.assertEqual((self.counted(7), self.counted(8)), (150, 150))
+
+    async def leave_and_return(self, member, days, role=RAIDER, back=RAIDER):
+        """Lose the role now and get one back after this many days, live."""
+        self.store.migrated = True
+        before = NS(**vars(member))
+        before.roles = member.roles + [self.guild.get_role(role)]
+        await bot_module.on_member_update(before, member)
+        await asyncio.gather(*list(bot_module._pending_losses))
+        member.roles[:] = [self.guild.get_role(back)]
+        self.now += timedelta(days=days)
+        self.store.load()  # Also after a restart
+        await bot_module.on_member_update(NS(roles=[]), member)
+
+    async def test_returning_raider_gets_old_rank_back_silently(self):
+        self.store.clocks[7] = Clock(ago(200), "x")
+        member = self.guild.member(7, ago(200), KNIGHT)
+        await self.leave_and_return(member, 60)
+        member.add_roles.assert_awaited_once_with(self.guild.get_role(KNIGHT))
+        self.guild.channel.send.assert_not_called()
+        member.roles.append(self.guild.get_role(KNIGHT))
+        self.now += timedelta(days=165)  # Day 365: a new rank is announced as usual
+        await self.check()
+        self.assertEqual(self.guild.channel.send.await_args.kwargs["embed"].title, "Promoted to rank3")
+
+    async def test_rank_taken_by_hand_before_the_break_is_silent_too(self):
+        self.store.clocks[7] = Clock(ago(200), "x")
+        await self.leave_and_return(self.guild.member(7, ago(200)), 60)
+        self.guild.channel.send.assert_not_called()
+
+    async def test_role_swap_still_announces_a_first_rank(self):
+        self.store.clocks[7] = Clock(ago(20), "x")
+        member = self.guild.member(7, ago(20))
+        await self.leave_and_return(member, 0, role=TRIAL)
+        member.add_roles.assert_awaited_once_with(self.guild.get_role(RECRUIT))
+        self.guild.channel.send.assert_awaited_once()
+
+    async def test_older_breaks_without_a_noted_rank_are_silent(self):
+        self.store.migrated = True
+        self.store.clocks[7] = Clock(ago(200), "x", lost_at=ago(10))
+        member = self.guild.member(7, ago(200), RAIDER)
+        await self.check()  # Came back while the bot was offline
+        member.add_roles.assert_awaited_once_with(self.guild.get_role(KNIGHT))
+        self.guild.channel.send.assert_not_called()
+
+    async def test_rank_earned_again_after_a_correction_is_announced(self):
+        self.store.migrated = True
+        self.store.clocks[7] = Clock(ago(500), "x", had_rank=3)
+        member = self.guild.member(7, ago(500), RAIDER, KNIGHT)
+        await self.served(member, "364d")
+        self.now += timedelta(days=1)
+        await self.check()
+        self.guild.channel.send.assert_awaited_once()
+
+    async def served(self, member, text):
+        ctx = NS(guild=self.guild, send=AsyncMock())
+        await bot_module.set_time_served.callback(ctx, member, served=text)
+        return ctx.send.await_args.args[0]
+
+    async def test_set_time_served(self):
+        self.store.migrated = True
+        self.store.clocks[7] = Clock(ago(890), "x")
+        self.store.manual[7] = ranks.ManualRank(5, ago(3))
+        member = self.guild.member(7, ago(890), RAIDER)
+        member.roles.append(self.guild.get_role(ranks.ROLE_THRESHOLDS[4][1]))
+        reply = await self.served(member, "1y 2m")
+        self.assertIn("**425** day(s)", reply)
+        self.assertIn("Earned rank: **rank3**", reply)
+        self.assertIn("**rank4** on **2027-04-16**", reply)
+        self.assertNotIn(7, self.store.manual)
+        await self.check()
+        member.add_roles.assert_awaited_once_with(self.guild.get_role(ranks.ROLE_THRESHOLDS[3][1]))
+        self.guild.channel.send.assert_not_called()  # Going down is silent
+
+    async def test_set_time_served_rejects_nonsense(self):
+        member = self.guild.member(7, ago(890), RAIDER)
+        self.assertIn("❌ Use years", await self.served(member, "a while"))
+        self.assertIn("too long", await self.served(member, "30y"))
+        self.assertEqual(bot_module.MEMBER_JOIN_OVERRIDES, {})
+
+    async def test_set_time_served_without_a_role_is_paused(self):
+        self.store.migrated = True
+        self.store.clocks[7] = Clock(ago(890), "x", lost_at=ago(300))
+        for uid in (7, 8):  # 8 never had a clock
+            member = self.guild.member(uid, ago(890))
+            self.assertIn("paused", await self.served(member, "100d"))
+            ctx = NS(guild=self.guild, send=AsyncMock())
+            await bot_module.rank_info.callback(ctx, member)
+            self.assertIn("**100** day(s) counted", ctx.send.await_args.args[0])
+        self.now = NOW + timedelta(days=60)
+        for member in self.guild.members:
+            member.roles.append(self.guild.get_role(RAIDER))
+            await bot_module.on_member_update(NS(roles=[]), member)
+            self.assertEqual(self.counted(member.id), 100)
+
+    async def test_rank_info_after_a_break(self):
+        self.store.migrated = True
+        self.store.clocks[7] = Clock(ago(200), "x" + ranks.BREAK_NOTE)
+        ctx = NS(guild=self.guild, send=AsyncMock())
+        await bot_module.rank_info.callback(ctx, self.guild.member(7, ago(400), RAIDER))
+        self.assertIn("breaks not counted", ctx.send.await_args.args[0])
+        self.assertIn("• Next: **rank3**", ctx.send.await_args.args[0])
+
+    async def test_dry_run_does_not_save_admin_dates(self):
+        self.store.migrated = True
+        self.store.clocks[7] = Clock(ago(400), "x", lost_at=ago(50))
+        bot_module.MEMBER_JOIN_OVERRIDES[7] = ago(200)
+        self.guild.member(7, ago(400), RAIDER)
+        with patch.object(bot_module, "RANK_DRY_RUN", True):
+            await self.check()
+        self.assertFalse(os.path.exists(bot_module.MEMBER_JOIN_OVERRIDES_FILE))
 
     async def test_dry_run_touches_nothing(self):
         trial = self.guild.member(7, ago(200), TRIAL, SQUIRE)
