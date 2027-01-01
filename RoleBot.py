@@ -161,6 +161,18 @@ def _clock_for(member: discord.Member) -> tuple[datetime, str] | None:
     return (clock.start, clock.source) if clock else None
 
 
+def _rank_before_loss(member: discord.Member, when: datetime) -> int:
+    """
+    rank_index of the rank this member had, or had earned if an admin took it just before.
+    Needs the member as they were before losing Trial/Raider.
+    """
+    held = max(map(ranks.rank_index, _held_rank_ids(member)), default=-1)
+    clock = _clock_for(member)
+    if clock is None or not _held_checked_ids(member):
+        return held
+    return max(held, ranks.rank_index(ranks.rank_for(ranks.days_served(clock[0], when), _is_trial(member))))
+
+
 async def _fetch_role_events(guild: discord.Guild) -> dict[int, list[ranks.RoleEvent]] | None:
     """Trial/Raider role changes per member from the audit log, or None if it can't be read."""
     checked = {role.id for role in _get_checked_roles(guild)}
@@ -265,8 +277,11 @@ async def _sync_clocks(guild: discord.Guild) -> bool:
             if user_id not in holders:
                 # Lost while the bot was offline: the audit log knows when, unless they left the server
                 lost = [e.when for e in events.get(user_id, []) if e.removed and e.when > (store.audit_seen or clock.start)]
-                in_server = guild.get_member(user_id) is not None
-                store.clocks[user_id] = ranks.on_loss(clock, max(lost) if lost and in_server else now)
+                member = guild.get_member(user_id)
+                store.clocks[user_id] = ranks.on_loss(
+                    clock, max(lost) if lost and member else now,
+                    (_rank_before_loss(member, now) if member and _held_rank_ids(member) else None),
+                )
 
     trial_ids = _trial_ids(guild)
     for member in holders.values():
@@ -568,7 +583,7 @@ async def on_member_update(before, after):
                     _pause_override(after.id, clock, [], held_after, now)
                 _save_clocks()
             elif held_before and not held_after and clock is not None:
-                clock_store.clocks[after.id] = ranks.on_loss(clock, now)
+                clock_store.clocks[after.id] = ranks.on_loss(clock, now, _rank_before_loss(before, now))
                 _save_clocks()
             if held_before and not held_after:
                 task = asyncio.create_task(_remove_rank_after_wait(after.id))
@@ -607,7 +622,8 @@ async def on_member_remove(member):
         clock = clock_store.clocks.get(member.id)
         if not _clocks_usable or clock is None:
             return
-        clock_store.clocks[member.id] = ranks.on_loss(clock, ranks.utcnow())
+        now = ranks.utcnow()
+        clock_store.clocks[member.id] = ranks.on_loss(clock, now, _rank_before_loss(member, now))
         try:
             _save_clocks()
         except OSError as e:
@@ -747,13 +763,22 @@ async def _forget_manual_rank(member: discord.Member) -> None:
 
 
 async def _set_start(member: discord.Member, start: datetime) -> None:
-    """Save a start date set by an admin. Without a Trial/Raider role it is paused from now on."""
+    """
+    Save a start date set by an admin. Without a Trial/Raider role it is paused from now on.
+    Ranks above the one it gives are news again when they are earned.
+    """
     MEMBER_JOIN_OVERRIDES[member.id] = start
     _save_member_join_overrides()
     async with _rank_lock:
-        if _clocks_usable and clock_store.migrated and not _held_checked_ids(member):
+        if _clocks_usable and clock_store.migrated:
             clock = clock_store.clocks.get(member.id) or ranks.Clock(start, "set by an admin")
-            clock_store.clocks[member.id] = ranks.Clock(clock.start, clock.source, ranks.utcnow())
+            if _held_checked_ids(member):
+                clock = ranks.Clock(clock.start, clock.source)
+            else:
+                now = ranks.utcnow()
+                earned = ranks.rank_index(ranks.rank_for(ranks.days_served(start, now), False))
+                clock = ranks.Clock(clock.start, clock.source, now, earned)
+            clock_store.clocks[member.id] = clock
             _save_clocks()
     await _forget_manual_rank(member)
 
@@ -926,7 +951,9 @@ async def _apply_roles_for_member(member: discord.Member, guild: discord.Guild, 
         await member.remove_roles(*to_remove)
     print(f"🎖️ {change}")
 
-    if promoted and channel:
+    recorded = clock_store.clocks.get(member.id)
+    had_rank = recorded.had_rank if recorded and recorded.had_rank is not None else -1
+    if promoted and channel and ranks.rank_index(target.id) > had_rank:
         try:
             text = messages.next_promotion(target.id)
             card = _promotion_card(member, target, text, days, is_trial)

@@ -93,6 +93,7 @@ class Clock:
     start: datetime
     source: str
     lost_at: datetime | None = None
+    had_rank: int | None = None  # rank_index before their last break: getting it back is no news
 
 
 def after_break(start: datetime, lost_at: datetime | None, when: datetime) -> datetime:
@@ -117,14 +118,17 @@ def on_gain(clock: Clock | None, when: datetime, is_trial: bool, source: str,
             return Clock(when, source)
     start = after_break(clock.start, clock.lost_at, when)
     moved = start != clock.start and not clock.source.endswith(BREAK_NOTE)
-    return Clock(start, clock.source + BREAK_NOTE if moved else clock.source)
+    had_rank = clock.had_rank
+    if had_rank is None and clock.lost_at is not None:  # Not noted at the time: what a Raider had earned
+        had_rank = rank_index(rank_for(days_served(clock.start, clock.lost_at), False))
+    return Clock(start, clock.source + BREAK_NOTE if moved else clock.source, had_rank=had_rank)
 
 
-def on_loss(clock: Clock | None, when: datetime) -> Clock | None:
+def on_loss(clock: Clock | None, when: datetime, had_rank: int | None = None) -> Clock | None:
     """The member lost their last Trial/Raider role."""
     if clock is None or clock.lost_at is not None:
         return clock
-    return Clock(clock.start, clock.source, when)
+    return Clock(clock.start, clock.source, when, had_rank)
 
 
 @dataclass
@@ -216,6 +220,7 @@ class ClockStore:
                 datetime.fromisoformat(c["start"]),
                 c["source"],
                 datetime.fromisoformat(c["lost_at"]) if c.get("lost_at") else None,
+                c.get("had_rank"),
             )
             for uid, c in raw["clocks"].items()
         }
@@ -237,6 +242,7 @@ class ClockStore:
                     "start": c.start.isoformat(),
                     "source": c.source,
                     "lost_at": c.lost_at.isoformat() if c.lost_at else None,
+                    "had_rank": c.had_rank,
                 }
                 for uid, c in self.clocks.items()
             },

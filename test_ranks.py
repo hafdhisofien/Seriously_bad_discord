@@ -517,6 +517,58 @@ class Bot(unittest.IsolatedAsyncioTestCase):
         await self.check()  # Found by the daily check
         self.assertEqual((self.counted(7), self.counted(8)), (150, 150))
 
+    async def leave_and_return(self, member, days, role=RAIDER, back=RAIDER):
+        """Lose the role now and get one back after this many days, live."""
+        self.store.migrated = True
+        before = NS(**vars(member))
+        before.roles = member.roles + [self.guild.get_role(role)]
+        await bot_module.on_member_update(before, member)
+        await asyncio.gather(*list(bot_module._pending_losses))
+        member.roles[:] = [self.guild.get_role(back)]
+        self.now += timedelta(days=days)
+        self.store.load()  # Also after a restart
+        await bot_module.on_member_update(NS(roles=[]), member)
+
+    async def test_returning_raider_gets_old_rank_back_silently(self):
+        self.store.clocks[7] = Clock(ago(200), "x")
+        member = self.guild.member(7, ago(200), KNIGHT)
+        await self.leave_and_return(member, 60)
+        member.add_roles.assert_awaited_once_with(self.guild.get_role(KNIGHT))
+        self.guild.channel.send.assert_not_called()
+        member.roles.append(self.guild.get_role(KNIGHT))
+        self.now += timedelta(days=165)  # Day 365: a new rank is announced as usual
+        await self.check()
+        self.assertEqual(self.guild.channel.send.await_args.kwargs["embed"].title, "Promoted to rank3")
+
+    async def test_rank_taken_by_hand_before_the_break_is_silent_too(self):
+        self.store.clocks[7] = Clock(ago(200), "x")
+        await self.leave_and_return(self.guild.member(7, ago(200)), 60)
+        self.guild.channel.send.assert_not_called()
+
+    async def test_role_swap_still_announces_a_first_rank(self):
+        self.store.clocks[7] = Clock(ago(20), "x")
+        member = self.guild.member(7, ago(20))
+        await self.leave_and_return(member, 0, role=TRIAL)
+        member.add_roles.assert_awaited_once_with(self.guild.get_role(RECRUIT))
+        self.guild.channel.send.assert_awaited_once()
+
+    async def test_older_breaks_without_a_noted_rank_are_silent(self):
+        self.store.migrated = True
+        self.store.clocks[7] = Clock(ago(200), "x", lost_at=ago(10))
+        member = self.guild.member(7, ago(200), RAIDER)
+        await self.check()  # Came back while the bot was offline
+        member.add_roles.assert_awaited_once_with(self.guild.get_role(KNIGHT))
+        self.guild.channel.send.assert_not_called()
+
+    async def test_rank_earned_again_after_a_correction_is_announced(self):
+        self.store.migrated = True
+        self.store.clocks[7] = Clock(ago(500), "x", had_rank=3)
+        member = self.guild.member(7, ago(500), RAIDER, KNIGHT)
+        await self.served(member, "364d")
+        self.now += timedelta(days=1)
+        await self.check()
+        self.guild.channel.send.assert_awaited_once()
+
     async def served(self, member, text):
         ctx = NS(guild=self.guild, send=AsyncMock())
         await bot_module.set_time_served.callback(ctx, member, served=text)
