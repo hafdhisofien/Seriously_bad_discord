@@ -40,7 +40,7 @@ PROMOTION_CHANNEL_ID = 1020680595757596802
 COOKING_CHANNEL_ID = 1451575975035801744  # Channel where pickle images are BANNED
 
 # Pickle detection: pickle_model.py scores an image, pickle_rules.py decides what counts as a pickle
-CLIP_ENABLED = True
+CLIP_ENABLED = False  # Turned off for now. True turns the cooking channel check back on
 PICKLE_MODEL_PATH = os.path.join(BASE_DIR, "pickle_model.npz")
 MAX_DOWNLOAD_BYTES = 30 * 1024 * 1024  # Bigger files are left alone, so they can't fill the memory
 
