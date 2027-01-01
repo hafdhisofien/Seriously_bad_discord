@@ -63,6 +63,11 @@ SLEEPY_USER_ID = 239089586964267008
 SLEEPY_MESSAGE = "go to sleep lil bro"
 SLEEPY_HOURS = range(0, 6)  # From midnight until 06:00
 
+# The first message of the day from this user, anywhere in the server, gets this reply
+BRUV_USER_ID = 138995976202354688
+BRUV_MESSAGE = "shut up bruv"
+_bruv_replied_on = None  # German date of the last reply. A restart forgets it
+
 
 def _is_sleepy_time(now: datetime | None = None) -> bool:
     return (now or ranks.utcnow()).astimezone(ranks.TIMEZONE).hour in SLEEPY_HOURS
@@ -632,6 +637,7 @@ async def on_member_remove(member):
 
 @bot.event
 async def on_message(message):
+    global _bruv_replied_on
     if RANK_DRY_RUN:
         return
 
@@ -648,6 +654,18 @@ async def on_message(message):
             print(f"❌ Missing permissions to reply in #{message.channel.name}")
         except Exception as e:
             print(f"⚠️ Error sending sleepy reply: {e}")
+
+    today = ranks.local_date(ranks.utcnow())
+    if message.guild is not None and message.author.id == BRUV_USER_ID and _bruv_replied_on != today:
+        previous, _bruv_replied_on = _bruv_replied_on, today  # Set first, so two quick messages get one reply
+        try:
+            await message.reply(BRUV_MESSAGE)
+        except discord.Forbidden:
+            _bruv_replied_on = previous  # Try again at their next message
+            print(f"❌ Missing permissions to reply in #{message.channel.name}")
+        except Exception as e:
+            _bruv_replied_on = previous
+            print(f"⚠️ Error sending bruv reply: {e}")
 
     # When :Umor: emoji is used, ping Umor in this channel
     if UMOR_EMOJI_ID in message.content:
