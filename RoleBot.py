@@ -116,6 +116,8 @@ def _load_member_join_overrides() -> None:
 
 def _save_member_join_overrides() -> None:
     """Persist MEMBER_JOIN_OVERRIDES to disk."""
+    if RANK_DRY_RUN:
+        return
     raw = {str(uid): dt.isoformat() for uid, dt in MEMBER_JOIN_OVERRIDES.items()}
     with open(MEMBER_JOIN_OVERRIDES_FILE, "w", encoding="utf-8") as f:
         json.dump(raw, f, indent=2)
@@ -131,6 +133,8 @@ try:
 except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
     _clocks_usable = False
     print(f"❌ Could not read {clock_store.path}: {e}. Ranking is OFF until it is repaired.")
+
+_process_started = ranks.utcnow()  # Role changes after this are seen live
 
 # Held for every clock or rank change, so the daily check and live events can't interleave
 _rank_lock = asyncio.Lock()
@@ -152,7 +156,7 @@ def _clock_for(member: discord.Member) -> tuple[datetime, str] | None:
     """(promotion clock start, where it came from), or None if unknown."""
     override = MEMBER_JOIN_OVERRIDES.get(member.id)
     if override is not None:
-        return override, "manual override"
+        return override, "set by an admin, later breaks not counted"
     clock = clock_store.clocks.get(member.id)
     return (clock.start, clock.source) if clock else None
 
@@ -220,6 +224,19 @@ async def _sync_from_audit_log(guild: discord.Guild) -> bool:
     return True
 
 
+def _pause_override(user_id: int, known: ranks.Clock, events: list[ranks.RoleEvent], held: set[int],
+                    now: datetime) -> None:
+    """Breaks don't count for a start date set by an admin either. It never restarts, not even for a Trial."""
+    start = MEMBER_JOIN_OVERRIDES.get(user_id)
+    if start is None:
+        return
+    clock = ranks.replay(events, held, set(), ranks.Clock(start, "", known.lost_at))
+    moved = ranks.after_break(clock.start, clock.lost_at, now)
+    if moved != start:
+        MEMBER_JOIN_OVERRIDES[user_id] = moved
+        _save_member_join_overrides()
+
+
 async def _sync_clocks(guild: discord.Guild) -> bool:
     """
     Bring clocks and manual ranks up to date, including changes made while the bot was offline.
@@ -246,15 +263,26 @@ async def _sync_clocks(guild: discord.Guild) -> bool:
     if guild.chunked:  # Otherwise absent members may just not be loaded
         for user_id, clock in list(store.clocks.items()):
             if user_id not in holders:
-                store.clocks[user_id] = ranks.on_loss(clock, now)
+                # Lost while the bot was offline: the audit log knows when, unless they left the server
+                lost = [e.when for e in events.get(user_id, []) if e.removed and e.when > (store.audit_seen or clock.start)]
+                in_server = guild.get_member(user_id) is not None
+                store.clocks[user_id] = ranks.on_loss(clock, max(lost) if lost and in_server else now)
 
     trial_ids = _trial_ids(guild)
     for member in holders.values():
         known = store.clocks.get(member.id)
+        held = _held_checked_ids(member)
+        mine = events.get(member.id, [])
         if known is not None and known.lost_at is None:
+            # Maybe they lost the role and got it back while the bot was offline
+            mine = [e for e in mine if store.audit_seen and store.audit_seen < e.when < _process_started]
+            clock = ranks.replay(mine, held, trial_ids, known)
+            if clock.lost_at is None:
+                store.clocks[member.id] = clock
+                _pause_override(member.id, known, mine, held, now)
             continue
-        mine = [e for e in events.get(member.id, []) if known is None or e.when > known.lost_at]
-        clock = ranks.replay(mine, _held_checked_ids(member), trial_ids, known)
+        mine = [e for e in mine if known is None or e.when > known.lost_at]
+        clock = ranks.replay(mine, held, trial_ids, known)
         if clock is None and first_run:
             start = max(member.joined_at or now, now - ranks.AUDIT_WINDOW)
             clock = ranks.Clock(start, "estimated: role is older than the audit log")
@@ -265,6 +293,8 @@ async def _sync_clocks(guild: discord.Guild) -> bool:
         elif clock is None or clock.lost_at is not None:
             clock = ranks.on_gain(clock, now, _is_trial(member), "first seen by daily check")
         store.clocks[member.id] = clock
+        if known is not None:
+            _pause_override(member.id, known, mine, held, now)
 
     _sync_manual_ranks(guild, events)
     _save_clocks()
@@ -534,6 +564,8 @@ async def on_member_update(before, after):
                 clock_store.clocks[after.id] = ranks.on_gain(
                     clock, now, bool(held_after & _trial_ids(guild)), "role given", after.joined_at
                 )
+                if clock is not None:
+                    _pause_override(after.id, clock, [], held_after, now)
                 _save_clocks()
             elif held_before and not held_after and clock is not None:
                 clock_store.clocks[after.id] = ranks.on_loss(clock, now)
@@ -714,6 +746,61 @@ async def _forget_manual_rank(member: discord.Member) -> None:
                 _save_clocks()
 
 
+async def _set_start(member: discord.Member, start: datetime) -> None:
+    """Save a start date set by an admin. Without a Trial/Raider role it is paused from now on."""
+    MEMBER_JOIN_OVERRIDES[member.id] = start
+    _save_member_join_overrides()
+    async with _rank_lock:
+        if _clocks_usable and clock_store.migrated and not _held_checked_ids(member):
+            clock = clock_store.clocks.get(member.id) or ranks.Clock(start, "set by an admin")
+            clock_store.clocks[member.id] = ranks.Clock(clock.start, clock.source, ranks.utcnow())
+            _save_clocks()
+    await _forget_manual_rank(member)
+
+
+def _role_name(guild: discord.Guild, role_id: int | None) -> str:
+    role = guild.get_role(role_id) if role_id else None
+    return role.name if role else "no rank"
+
+
+def _next_rank_line(guild: discord.Guild, start: datetime, days: int, is_trial: bool) -> str | None:
+    upcoming = ranks.next_rank(days, is_trial)
+    if not upcoming:
+        return None
+    needed, role_id = upcoming
+    due = ranks.local_date(start) + timedelta(days=needed)
+    return f"• Next: **{_role_name(guild, role_id)}** on **{due}** at {ranks.PROMOTION_HOUR}:00 German time"
+
+
+@bot.command()
+@commands.has_permissions(administrator=True)
+async def set_time_served(ctx, member: discord.Member, *, served: str):
+    """Set how long a member has really raided: !set_time_served @member 1y2m (or 14m, 200d)"""
+    now = ranks.utcnow()
+    days = ranks.parse_served(served)
+    if days is None:
+        await ctx.send("❌ Use years, months and days, e.g. `1y2m`, `14m` or `200d`.")
+        return
+    longest = ranks.days_served(START_DATE, now)
+    if days > longest:
+        await ctx.send(f"❌ That's too long. Time counts from {START_DATE.date()}, so {longest} days at most.")
+        return
+
+    start = ranks.start_for(days, now)
+    await _set_start(member, start)
+
+    lines = [f"✅ {member.mention} now has **{days}** day(s) counted."]
+    if _held_checked_ids(member):
+        is_trial = _is_trial(member)
+        lines.append(f"• Earned rank: **{_role_name(ctx.guild, ranks.rank_for(days, is_trial))}**")
+        lines.append(_next_rank_line(ctx.guild, start, days, is_trial))
+        lines.append(f"The rank updates at {ranks.PROMOTION_HOUR}:00 German time, "
+                     f"or run `!apply_member_roles {member.id}` now.")
+    else:
+        lines.append("They have no Trial/Raider role, so the clock is paused until they get one.")
+    await ctx.send("\n".join(filter(None, lines)), allowed_mentions=discord.AllowedMentions.none())
+
+
 @bot.command()
 @commands.has_permissions(administrator=True)
 async def set_member_start(ctx, member: discord.Member, start_date: str):
@@ -727,9 +814,7 @@ async def set_member_start(ctx, member: discord.Member, start_date: str):
         await ctx.send("❌ Invalid date. Use `YYYY-MM-DD`, e.g. `2026-05-28`.")
         return
 
-    MEMBER_JOIN_OVERRIDES[member.id] = parsed
-    _save_member_join_overrides()
-    await _forget_manual_rank(member)
+    await _set_start(member, parsed)
 
     days = max(ranks.days_served(parsed, ranks.utcnow()), 0)
     await ctx.send(
@@ -857,7 +942,12 @@ async def _apply_roles_for_member(member: discord.Member, guild: discord.Guild, 
 async def rank_info(ctx, member: discord.Member):
     """Show a member's promotion clock and next rank: !rank_info @member"""
     if not _held_checked_ids(member):
-        await ctx.send(f"ℹ️ {member.mention} has no Trial/Raider role, so no rank applies.")
+        reply = f"ℹ️ {member.mention} has no Trial/Raider role, so no rank applies."
+        recorded, clock = clock_store.clocks.get(member.id), _clock_for(member)
+        if recorded is not None and recorded.lost_at is not None:
+            counted = max(ranks.days_served(clock[0], recorded.lost_at), 0)
+            reply += f" Clock paused since **{ranks.local_date(recorded.lost_at)}** with **{counted}** day(s) counted."
+        await ctx.send(reply, allowed_mentions=discord.AllowedMentions.none())
         return
     clock = _clock_for(member)
     if clock is None:
@@ -868,26 +958,20 @@ async def rank_info(ctx, member: discord.Member):
     days = max(ranks.days_served(start, ranks.utcnow()), 0)
     is_trial = _is_trial(member)
 
-    def role_name(role_id: int | None) -> str:
-        role = ctx.guild.get_role(role_id) if role_id else None
-        return role.name if role else "no rank"
-
     lines = [
         f"**Rank info for {member.mention}** ({'Trial' if is_trial else 'Raider'})",
         f"• Clock started: **{ranks.local_date(start)}** ({source})",
         f"• Days counted: **{days}**",
-        f"• Earned rank: **{role_name(ranks.rank_for(days, is_trial))}**",
+        f"• Earned rank: **{_role_name(ctx.guild, ranks.rank_for(days, is_trial))}**",
     ]
     if is_trial and days < ranks.TRIAL_HOLD_DAYS:
         lines.append(f"• Trial hold: **{ranks.TRIAL_HOLD_DAYS - days}** day(s) left")
     manual = clock_store.manual.get(member.id)
     if manual is not None:
         lines.append(f"• Rank set by hand on **{manual.when.date()}**: kept until a higher one is earned")
-    upcoming = ranks.next_rank(days, is_trial)
+    upcoming = _next_rank_line(ctx.guild, start, days, is_trial)
     if upcoming:
-        needed, role_id = upcoming
-        due = ranks.local_date(start) + timedelta(days=needed)
-        lines.append(f"• Next: **{role_name(role_id)}** on **{due}** at {ranks.PROMOTION_HOUR}:00 German time")
+        lines.append(upcoming)
     await ctx.send("\n".join(lines), allowed_mentions=discord.AllowedMentions.none())
 
 
