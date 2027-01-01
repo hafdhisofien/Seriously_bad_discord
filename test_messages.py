@@ -265,18 +265,28 @@ class Others(Base):
             await self.post(m)
         bot_module.bot.process_commands.assert_awaited_once()
 
-    async def test_bruv_reply_to_every_message_everywhere(self):
-        for channel_id in (bot_module.PROMOTION_CHANNEL_ID, bot_module.COOKING_CHANNEL_ID, 3):
-            m = await self.post(self.message(author_id=bot_module.BRUV_USER_ID, channel_id=channel_id))
+    async def bruv(self, day, hour, **kwargs):
+        now = datetime(2026, 6, day, hour, tzinfo=bot_module.ranks.TIMEZONE)
+        m = self.message(author_id=bot_module.BRUV_USER_ID, **kwargs)
+        with patch.object(bot_module.ranks, "utcnow", lambda: now):
+            return await self.post(m)
+
+    async def test_bruv_reply_once_a_day(self):
+        self.use(bot_module, "_bruv_replied_on", None)
+        for day, channel_id in ((15, bot_module.PROMOTION_CHANNEL_ID), (16, bot_module.COOKING_CHANNEL_ID), (17, 3)):
+            m = await self.bruv(day, 0, channel_id=channel_id)
             m.reply.assert_awaited_once_with(bot_module.BRUV_MESSAGE)
-            m.delete.assert_not_called()
+            (await self.bruv(day, 23)).reply.assert_not_called()
         (await self.post(self.message(author_id=5))).reply.assert_not_called()
 
     async def test_bruv_reply_without_permission_is_harmless(self):
+        self.use(bot_module, "_bruv_replied_on", None)
         m = self.message(author_id=bot_module.BRUV_USER_ID)
         m.reply.side_effect = discord.Forbidden(MagicMock(status=403, reason="x"), "x")
         await self.post(m)
         bot_module.bot.process_commands.assert_awaited_once()
+        m = await self.post(self.message(author_id=bot_module.BRUV_USER_ID))  # That one didn't count
+        m.reply.assert_awaited_once()
 
     async def test_commands_only_in_our_server(self):
         self.assertTrue(await bot_module._only_in_our_server(NS(guild=NS(id=bot_module.GUILD_ID))))
